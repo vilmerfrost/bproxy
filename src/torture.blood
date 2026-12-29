@@ -111,6 +111,7 @@ pub fn torture_check(raw: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Trouble }
 {
     let a = Args.parse(raw, ["--only"], ["--all", "--json"])?
+    if a.has("--help") { return show_help("torture-check")? }
     a.no_places()?
     let only = a.number("--only", 0, 1, NAMES.len())?
     let json = a.has("--json")

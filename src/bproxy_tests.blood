@@ -206,7 +206,72 @@ test "messages are cut out of a stream with every byte" {
     let small = Splitter.new(4)
     small.buf.push_str("123456789\n{}\n")
     let big = small.next() ?? Piece { raw: std.bytes.Bytes.new() }
-    assert big.to == 10 - 1 || big.huge
+    assert big.huge && big.json().is_empty()
+}
+
+test "recorder keeps credentials out of both header lists" {
+    let headers: Vec<Header> = []
+    for name in ["authorization", "X-API-Key", "pRoXy-Authorization", "COOKIE", "sEt-CoOkIe", "X-Codex-Api-Key", "X-RateLimit-Secret"] {
+        headers.push(Header { name: name.clone(), value: "privateSECRET" })
+    }
+    let r = web_record(Exchange { headers }, false)
+    assert !bytes_of(record_line(r)).contains("privateSECRET")
+    assert r.redacted && r.ratelimit.is_empty()
+}
+
+test "recorder decodes escaped names and removes complete secret values" {
+    let doc = r#"{"p\u0061ssword":"plainSECRET","api_key":{"value":"nestedSECRET"},"gh\u0070_keySECRET":"ok","count":1}"#
+    assert cleaned(doc, false) == r#"{"p\u0061ssword":"[REDACTED]","api_key":"[REDACTED]","[REDACTED]":"[REDACTED]","count":1}"#
+    assert cleaned("data:  {\"text\":\"ghp_abc\"}\n\ndata: {\"te\\u0078t\":\"defSECRET\"}\n\n", true) == "withheld"
+    assert cleaned("data: {\"text\":\"ghp_longSECRET\"}\n\ndata: {\"text\":\"suffix\"}\n\n", true) == "withheld"
+    assert !cleaned("BEARER\tvalueSECRET and sk-SECRET", false).contains("SECRET")
+    assert !cleaned("Bearer abcdefghijkl", false).contains("abcdefghijkl")
+}
+
+test "the breaker evicts the least recently updated fingerprint" {
+    let b = Breaker.new(1, 10000)
+    for i in 0..4096 { b.note("k$i", i) }
+    b.note("k0", 4096)
+    b.note("new", 4097)
+    assert b.is_open("k0", 4098) && !b.is_open("k1", 4098) && b.is_open("new", 4098)
+}
+
+test "MCP capture and framing are independent of read boundaries" {
+    let wire = "123456789\nContent-Length: 6\r\n\r\nabcdefcOntent-length: 2\r\n\r\n{}[]\n"
+    for step in 1..wire.len() + 1 {
+        let s = Splitter.new(4)
+        let raw = std.bytes.Bytes.new()
+        let found: Vec<str> = []
+        let at: u64 = 0
+        while at < wire.len() {
+            let end = std.num.min(at + step, wire.len())
+            s.buf.push_str(wire[at..end])
+            at = end
+            while s.take(at == wire.len()) is .Some(p) {
+                raw.push_bytes(p.raw.view_of())
+                if !p.huge { found.push("${s.framed} ${text_of(p.json())}") }
+            }
+        }
+        assert bytes_of(raw) == wire && found == ["true {}", "false []"]
+    }
+}
+
+test "recorder flushes a quota-only batch ending in a blocked request" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("snapshot.json")?
+        let ch = std.sync.Channel.new<Note>(2)
+        defer std.sync.Channel.release(move ch)
+        let _ = ch.send(Note.Web(Exchange { status: 429, provider: "claude" }))
+        let _ = ch.send(Note.Web(Exchange { status: 508, tripped: true }))
+        std.sync.Channel.close(ch)
+        let log: Option<std.os.Fd> = .None
+        defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+        run_recorder(RecorderPlan { quota_out: path.clone() }, log, ch)
+        let s = std.json.decode_bytes<Snapshot>(std.sys.Fs.read_text(path)?)?
+        assert s.schema == 1 && s.provider == "claude" && s.recent_429 == 1 && s.headroom_pct == Option.Some(0.0)
+    }
 }
 
 test "what an MCP message is about" {

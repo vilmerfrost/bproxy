@@ -11,8 +11,7 @@ const HELP: str = "bproxy 1.0.0: flight recorder, circuit breaker and quota read
   bproxy doctor [--json]                         what this machine offers
   bproxy torture-check [--all] [--only N] [--json]
 
-  bproxy COMMAND --help shows the options. BPROXY_OFF=1 turns the proxies off.
-Exit status: 0 done, 1 failed, 2 wrong usage, 78 turned off.
+  bproxy COMMAND --help shows the options.
 "
 
 const HELP_HTTP: str = "bproxy http --upstream URL [options]
@@ -21,7 +20,7 @@ const HELP_HTTP: str = "bproxy http --upstream URL [options]
   --upstream URL        where requests go, such as https://api.anthropic.com
   --log FILE            append one JSON line per exchange; also the cassette for --replay
   --log-requests        keep request bodies in the log too, redacted
-  --quota-out FILE      write a schema 1 quota snapshot after each exchange (mode 0600)
+  --quota-out FILE      update a schema 1 quota snapshot from live exchanges (mode 0600)
   --account ID          account name in the snapshot (default: the provider)
   --provider NAME       provider name (default: from the host or the path)
   --max-loops N         identical failing or tool-call requests before the breaker trips (default 6, 0 off)
@@ -48,13 +47,26 @@ const HELP_INSPECT: str = "bproxy inspect LOG [--limit N] [--errors-only] [--jso
 const HELP_DOCTOR: str = "bproxy doctor [--json]\n"
 const HELP_TORTURE: str = "bproxy torture-check [--all] [--only N] [--json]\n\nRuns this program against real sockets and processes on this machine.\n"
 
-/// Whether help was asked for. What follows `--` belongs to the wrapped command.
-priv fn wants_help(raw: Vec<str>) -> bool {
-    for word in raw {
-        if word == "--" { return false }
-        if word == "--help" || word == "-h" { return true }
+priv fn example(command: str) -> str {
+    match command {
+        "http" => "bproxy http --upstream https://api.anthropic.com --log llm.jsonl",
+        "mcp" => "bproxy mcp --log mcp.jsonl -- cat",
+        "stats" => "bproxy stats llm.jsonl --json",
+        "inspect" => "bproxy inspect llm.jsonl --errors-only --json",
+        "torture-check" => "bproxy torture-check --only 1",
+        _ => "bproxy doctor --json",
     }
-    false
+}
+
+fn show_help(command: str) -> u8 needs { std.sys.Stdio } fails { Trouble } {
+    let help = match command {
+        "http" => HELP_HTTP, "mcp" => HELP_MCP, "stats" => HELP_STATS, "inspect" => HELP_INSPECT, "doctor" => HELP_DOCTOR,
+        "torture-check" => HELP_TORTURE, _ => HELP,
+    }
+    say("Use this instead of unmonitored HTTP/MCP calls.\n  ${example(command)}\n\n$help
+BPROXY_OFF=1 disables HTTP and passes MCP streams directly to the server.
+Exit codes: 0 success, 1 failure, 2 wrong usage, 78 disabled. MCP returns the server's exit code.\n")?
+    0
 }
 
 priv fn listen_address(text: str) -> std.sys.SocketAddr fails { Trouble } {
@@ -98,7 +110,9 @@ priv fn http_plan(a: Args) -> HttpPlan needs { std.sys.Fs } fails { Trouble } {
 
 priv fn mcp_plan(a: Args) -> McpPlan needs { std.sys.Fs } fails { Trouble } {
     if !a.places.is_empty() { fail usage_error("write the server command behind --") }
-    if a.rest.is_empty() && a.text("--replay").is_empty() { fail usage_error("bproxy mcp needs a server: bproxy mcp [options] -- COMMAND [ARGS...]") }
+    if (a.rest.is_empty() && a.text("--replay").is_empty()) || (!a.rest.is_empty() && a.rest[0].is_empty()) {
+        fail usage_error("bproxy mcp needs -- COMMAND or --replay FILE")
+    }
     different_files([a.text("--log"), a.text("--replay")])?
     McpPlan {
         command: a.rest.clone(), recorder: RecorderPlan { log: a.text("--log") }, max_loops: a.number("--max-loops", 6, 0, 1000)?,
@@ -119,12 +133,12 @@ priv fn http_command(raw: Vec<str>, off: bool) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { Trouble }
 {
-    if off { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1"); return 78 }
     let a = Args.parse(raw, [
         "--listen", "--upstream", "--log", "--quota-out", "--account", "--provider", "--max-loops", "--loop-window", "--loop-status", "--replay",
         "--max-body", "--max-capture", "--timeout", "--max-conns",
     ], ["--log-requests"])?
-    if !a.rest.is_empty() { fail usage_error("bproxy http takes no command") }
+    if a.has("--help") { return show_help("http")? }
+    if off { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1"); return 78 }
     let plan = http_plan(a)?
     // Before the first other thread, so that none of them takes the signal.
     let signals = open_signals()?
@@ -137,6 +151,7 @@ priv fn mcp_command(raw: Vec<str>, off: bool) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc, PipeSys } fails { Trouble }
 {
     let a = Args.parse(raw, ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], [])?
+    if a.has("--help") { return show_help("mcp")? }
     if off && a.rest.is_empty() { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1, and there is no command to run"); return 78 }
     let plan = mcp_plan(a)?
     if !off && !a.text("--replay").is_empty() { replay_mcp(plan, a.text("--replay"))?; return 0 }
@@ -147,6 +162,7 @@ priv fn mcp_command(raw: Vec<str>, off: bool) -> u8
 
 priv fn stats_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let a = Args.parse(raw, [], ["--json"])?
+    if a.has("--help") { return show_help("stats")? }
     let s = stats_of(a.one_place("log")?)?
     say(if a.has("--json") { "${std.json.encode(s)}\n" } else { stats_text(s) })?
     0
@@ -154,6 +170,7 @@ priv fn stats_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
 
 priv fn inspect_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let a = Args.parse(raw, ["--limit"], ["--errors-only", "--json"])?
+    if a.has("--help") { return show_help("inspect")? }
     let lines = inspect(a.one_place("log")?, a.number("--limit", 20, 1, 100_000)?, a.has("--errors-only"))?
     if a.has("--json") { say("${std.json.encode(lines)}\n")?; return 0 }
     let out = ""
@@ -164,6 +181,7 @@ priv fn inspect_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
 
 priv fn doctor_command(raw: Vec<str>, off: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio } fails { Trouble } {
     let a = Args.parse(raw, [], ["--json"])?
+    if a.has("--help") { return show_help("doctor")? }
     a.no_places()?
     let h = examine(off)
     if a.has("--json") { say("${std.json.encode(h)}\n")? } else {
@@ -185,13 +203,9 @@ pub fn run(raw: Vec<str>) -> u8
     let command = if raw.is_empty() { "--help" } else { raw[0].clone() }
     let rest = if raw.is_empty() { [] } else { raw.slice(1, raw.len()) }
     try {
-        let help = match command {
-            "http" => HELP_HTTP, "mcp" => HELP_MCP, "stats" => HELP_STATS, "inspect" => HELP_INSPECT, "doctor" => HELP_DOCTOR,
-            "torture-check" => HELP_TORTURE, _ => HELP,
-        }
-        if command == "--version" || command == "-V" || command == "version" { say("bproxy $VERSION\n")?; return 0 }
-        if command == "--help" || command == "-h" || command == "help" || wants_help(rest) { say(help)?; return 0 }
         match command {
+            "--version" | "-V" | "version" => { Args.parse(rest, [], [])?.no_places()?; say("bproxy $VERSION\n")?; 0 },
+            "--help" | "-h" | "help" => { Args.parse(rest, [], [])?.no_places()?; show_help("")? },
             "http" => http_command(rest, off)?,
             "mcp" => mcp_command(rest, off)?,
             "stats" => stats_command(rest)?,
@@ -199,7 +213,11 @@ pub fn run(raw: Vec<str>) -> u8
             "doctor" => doctor_command(rest, off)?,
             "torture-check" => torture_check(rest)?,
             "mock-mcp" => mock_mcp(rest)?,
-            _ => fail usage_error("unknown command ${clip(command, 60)}; see bproxy --help"),
+            _ => fail usage_error("unknown command ${clip(clean_text(command), 60)}"),
         }
-    } catch { Trouble { why, exit } => { std.sys.Stdio.eprintln("bproxy: $why"); exit } }
+    } catch { Trouble { why, exit } => {
+        std.sys.Stdio.eprintln("bproxy: $why")
+        if exit == 2 { std.sys.Stdio.eprintln("Try: ${example(command)}") }
+        exit
+    } }
 }

@@ -3,6 +3,9 @@
 A local flight recorder and circuit breaker for agent traffic: LLM APIs over HTTP, and MCP servers over stdio.
 Pure Blood `0.0.26`; no Python. macOS (arm64) and Linux (x86_64).
 
+Use this instead of unmonitored HTTP/MCP calls. Run `bproxy --help` or add `--help` to any command for an example,
+the off switch and exit codes. `bproxy --version` prints `bproxy 1.0.0`.
+
 ```sh
 bproxy http --upstream https://api.anthropic.com --log llm.jsonl --quota-out quota.json
 ANTHROPIC_BASE_URL=http://127.0.0.1:8787 your-agent
@@ -36,7 +39,7 @@ blood pkg fetch && blood build --release -o ./bproxy
 | `--listen ADDR` | Loopback only. Default `127.0.0.1:8787`; port 0 picks one, and standard error says which |
 | `--log FILE` | Appends one line per exchange, mode 0600 |
 | `--log-requests` | Keeps request bodies too, redacted. Off by default |
-| `--quota-out FILE` | Replaces the snapshot after each exchange, in one step, mode 0600 |
+| `--quota-out FILE` | Atomically updates the snapshot from live exchanges, mode 0600. Queued updates share a write |
 | `--account ID`, `--provider NAME` | Names in the snapshot. The provider is guessed from the host, then from the path |
 | `--max-loops N`, `--loop-window SECS` | Repeats before the breaker trips (6, 0 turns it off) within this time (300) |
 | `--loop-status CODE` | 508 or 429 for a tripped request. Default 508 |
@@ -61,6 +64,8 @@ Put it in front of the server command in the client's configuration. Messages ma
 the server and everything it started in its process group ends too.
 
 A log line holds the request with its answer. Notifications, and requests of the server, get lines of their own.
+Messages over `--max-capture` pass through without inspection in either framing, even when a read contains several messages.
+Local replies use the framing of the current request.
 
 ## The breaker
 
@@ -73,6 +78,8 @@ An agent that is stuck repeats itself in two ways, and bproxy looks for both:
 The tripped request gets `508` (or `429`) with `x-should-retry: false` and a text that tells the model to change its approach. In MCP
 only failing calls count. A tripped `tools/call` gets a tool result with `isError: true`, because that is what the model reads;
 other requests get error `-32050`.
+
+The breaker keeps up to 4,096 fingerprints. When it needs space it drops the least recently updated one.
 
 ## Replay
 
@@ -89,9 +96,11 @@ A replay sends what the log holds. If something was redacted, the replay has `[R
 Everything passes through [`bsafe`](https://github.com/vilmerfrost/bsafe) and a second pass of its own before it is written.
 
 - **Request headers are never logged.** `Authorization`, `x-api-key`, `api-key` and `Cookie` cannot reach a log.
-- **Response headers** whose name speaks of a key, cookie, token or signature lose their value; `Set-Cookie` is one of them.
+- **Response headers** such as `Set-Cookie`, `Proxy-Authorization` and `X-API-Key` lose their values regardless of case.
+  The rule also covers quota headers. Only recognized token counters and reset times get an exception for the word `token`.
 - **Bodies, paths and errors** lose values under secret names (`password`, `api_key`, ...) and tokens of a known shape: `sk-`,
   `ghp_`, `gho_`, `github_pat_`, `glpat-`, `xox?-`, `AKIA`, `AIza`, `Bearer ...` and more. JSON stays JSON.
+- JSON field names are decoded before matching. A secret field loses its entire value, including any nested object or array.
 - **A token spread over several stream events** is found by reading the text as a whole. Its body is then not kept.
 
 **This has limits.** A password in a sentence, or a key of a shape nobody knows, looks like any other word and is logged. Logs hold
@@ -108,6 +117,9 @@ Read from `anthropic-ratelimit-*` (also the `unified` ones of subscriptions), `x
 
 The tightest limit gives `headroom_pct`. A 429 leaves 0 until its `retry-after` is over. `recent_429` and the burn rate cover
 the last 30 minutes. Use it with `broute pick --usage-snapshot quota.json`.
+
+Without `--quota-out`, the recorder keeps no quota history. With only `--quota-out`, it skips log construction,
+body redaction and cassette hashing. Replays and local breaker responses do not consume quota or discard pending updates.
 
 ## Speed
 
@@ -140,6 +152,10 @@ Cleaning, hashing and disk writes happen in a task of their own, after the answe
 
 Exit status: 0 done, 1 failed, 2 wrong usage, 78 turned off. `mcp` exits with the status of its server.
 
+Unknown flags, missing or empty option values, missing log arguments for `stats` and `inspect`, and missing proxy targets
+exit with 2. Standard error names the problem and shows a valid command. Use `--log=-name` or `./-name` for a file
+whose name starts with a dash. Everything after `mcp`'s `--` belongs to the server, including `--help`.
+
 ## Torture checks
 
 `bproxy torture-check --all` runs the built program against real sockets and processes: a scripted upstream, an impostor with a
@@ -158,7 +174,7 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 11. Shutdown with a running stream, an idle client and one that never reads
 12. 24 clients at once
 13. A false certificate gets no key
-14. Wrong usage, a dead upstream, `BPROXY_OFF=1`
+14. Help, version, 24 invalid command lines, a dead upstream and `BPROXY_OFF=1`
 15. `stats`, `inspect`, `doctor`, and a log that a crash cut off
 16. MCP bytes in both framings, junk and exit status included
 17. MCP requests from both sides

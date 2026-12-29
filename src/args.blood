@@ -18,19 +18,21 @@ pub fn Args.parse(raw: Vec<str>, valued: Vec<str>, flags: Vec<str>) -> Args fail
         let word = raw[i].clone()
         i += 1
         if word == "--" { a.rest = raw.slice(i, raw.len()); break }
-        if !word.starts_with("--") { a.places.push(move word); continue }
+        if word == "--help" || word == "-h" { let _ = a.flags.insert("--help"); continue }
+        if !word.starts_with("-") { a.places.push(move word); continue }
         let eq = std.bytes.find_byte(word, 0, word.len(), '=')
         let name = word[0..eq].clone()
         if listed(name, valued) {
             let value = if eq < word.len() { word[eq + 1..].clone() } else {
-                if i >= raw.len() { fail usage_error("$name needs a value") }
+                if i >= raw.len() || raw[i].starts_with("-") { fail usage_error("$name needs a value") }
                 i += 1
                 raw[i - 1].clone()
             }
+            if value.is_empty() { fail usage_error("$name needs a value") }
             if a.values.contains(name) { fail usage_error("$name is there twice") }
             a.values.insert(move name, move value)
         } else if eq == word.len() && listed(name, flags) { let _ = a.flags.insert(move name) } else {
-            fail usage_error("unknown option ${clip(name, 60)}")
+            fail usage_error("unknown option ${clip(clean_text(name), 60)}")
         }
     }
     a
@@ -47,11 +49,11 @@ pub fn Args.number(a: Args, name: str, usual: u64, least: u64, most: u64) -> u64
 }
 
 pub fn Args.no_places(a: Args) fails { Trouble } {
-    if !a.places.is_empty() { fail usage_error("unexpected argument ${clip(a.places[0], 60)}") }
+    if !a.places.is_empty() || !a.rest.is_empty() { fail usage_error("unexpected argument") }
 }
 
 /// The one log that `stats` and `inspect` read.
 pub fn Args.one_place(a: Args, what: str) -> str fails { Trouble } {
-    if a.places.len() != 1 { fail usage_error("expected one $what") }
+    if a.places.len() != 1 || a.places[0].is_empty() || !a.rest.is_empty() { fail usage_error("expected one $what") }
     a.places[0].clone()
 }

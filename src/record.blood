@@ -117,10 +117,18 @@ pub fn cassette_key(method: str, target: str, body: [u8]) -> str {
 /// Header names whose value never leaves this process.
 pub fn is_secret_header(name: str) -> bool {
     let n = lower(name)
-    for word in ["authorization", "cookie", "api-key", "apikey", "token", "secret", "password", "credential", "signature", "session"] {
-        if n.contains(word) && !is_limit_header(n) { return true }
+    for word in ["authorization", "cookie", "api-key", "apikey", "secret", "password", "credential", "signature", "session"] {
+        if n.contains(word) { return true }
     }
-    false
+    // Providers count tokens. Only these exact counters and reset times are public.
+    if !n.contains("token") { return false }
+    for kind in ["limit", "remaining", "reset"] {
+        if n == "x-ratelimit-$kind-tokens" { return false }
+        for unit in ["tokens", "input-tokens", "output-tokens"] {
+            if n == "anthropic-ratelimit-$unit-$kind" { return false }
+        }
+    }
+    true
 }
 
 priv fn is_limit_header(name: str) -> bool {
@@ -138,18 +146,16 @@ priv fn is_plain_value(v: str) -> bool {
 }
 
 pub fn limit_headers(headers: Vec<Header>) -> Vec<Header> {
-    [Header { name: lower(h.name), value: clean_text(h.value) } for h in headers if is_limit_header(lower(h.name)) && is_plain_value(h.value)]
+    [Header { name: lower(h.name), value: clean_text(h.value) } for h in headers if is_limit_header(lower(h.name)) && !is_secret_header(h.name) && is_plain_value(h.value)]
 }
 
-priv fn clean_headers(headers: Vec<Header>) -> Vec<Header> {
-    let out: Vec<Header> = []
+priv fn clean_headers(headers: Vec<Header>, mut r: Record) {
     for h in headers {
-        let value = if is_secret_header(h.name) { MARK.clone() }
-            else if is_limit_header(lower(h.name)) && is_plain_value(h.value) { h.value.clone() }
-            else { clean_text(h.value) }
-        out.push(Header { name: clean_text(h.name), value })
+        let value = if is_secret_header(h.name) { MARK.clone() } else { clean_text(h.value) }
+        let name = clean_text(h.name)
+        if value != h.value || name != h.name { r.redacted = true }
+        r.headers.push(Header { name, value })
     }
-    out
 }
 
 /// Puts a cleaned body into its record, in the form that brings it back byte for byte.
@@ -185,8 +191,9 @@ pub fn web_record(move x: Exchange, requests: bool) -> Record {
         req_bytes: x.request.len(), res_bytes: x.res_bytes, input_tokens: x.tokens.input, output_tokens: x.tokens.output,
         cached_tokens: x.tokens.cached, cache_write_tokens: x.tokens.cache_write, total_tokens: x.tokens.total(),
         loop_tripped: x.tripped, replayed: x.replayed, key: cassette_key(x.method, x.target, x.request),
-        ratelimit: limit_headers(x.headers), headers: clean_headers(x.headers),
+        ratelimit: limit_headers(x.headers),
     }
+    clean_headers(x.headers, mut r)
     if requests && !x.request.is_empty() { r.request = clean_request(x.request, mut r) }
     if !x.omitted.is_empty() { r.body_omitted = x.omitted.clone() } else { keep_body(mut r, x.kept.view_of(), x.events) }
     r
@@ -228,23 +235,28 @@ pub fn run_recorder(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
     let quota = Quota.new(plan.account)
+    let pending = false
     let told = false
     while true {
         let note = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-        let web = false
-        let record = match move note {
+        // Log-only runs must not accumulate quota history. Quota-only runs need no
+        // cassette key, body cleaning or serialized log record.
+        let record: Option<Record> = match move note {
             .Web(x) => {
-                web = !x.replayed && !x.tripped
-                if web { quota.note(x.provider, x.status, x.headers, x.tokens.total(), std.time.wall_ns()) }
-                web_record(move x, plan.requests)
+                if !plan.quota_out.is_empty() && !x.replayed && !x.tripped {
+                    quota.note(x.provider, x.status, x.headers, x.tokens.total(), std.time.wall_ns())
+                    pending = true
+                }
+                if log.is_some() { .Some(web_record(move x, plan.requests)) } else { .None }
             },
-            .Rpc(x) => rpc_record(move x),
+            .Rpc(x) => .Some(rpc_record(move x)),
         }
         let failed: Option<std.sys.IoError> = try {
-            if log is .Some(fd) { std.sys.Fs.write_all(fd, record_line(record).view_of())? }
-            // With more notes waiting, the snapshot after them is as good.
-            if web && !plan.quota_out.is_empty() && inbox.len() == 0 {
+            if log is .Some(fd) && record is .Some(r) { std.sys.Fs.write_all(fd, record_line(r).view_of())? }
+            // A batch can end with a local refusal, which has no usage of its own.
+            if pending && inbox.len() == 0 {
                 write_private(plan.quota_out, "${std.json.encode(quota.snapshot(std.time.wall_ns()))}\n")?
+                pending = false
             }
             .None
         } catch { e => .Some(e) }

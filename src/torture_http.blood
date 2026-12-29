@@ -461,11 +461,24 @@ pub fn check_refusals(l: Lab) -> str needs { std.sys.Net, std.os.Libc, std.sys.P
     ]
     for args in wrong {
         let r = l.run(args, "", [])?
-        need(r.code() == 2 && r.err.starts_with("bproxy: ") && r.out.is_empty(), "$args ended with ${r.code()}: ${r.err}")?
+        need(r.code() == 2 && r.err.starts_with("bproxy: ") && r.err.contains("Try: bproxy ") && r.out.is_empty(), "$args ended with ${r.code()}: ${r.err}")?
     }
-    for name in ["http", "mcp", "stats", "inspect", "doctor", "torture-check"] {
-        let r = l.run([name.clone(), "--help"], "", [])?
-        need(r.code() == 0 && r.out.contains("bproxy $name"), "$name --help ended with ${r.code()}")?
+    let bad: Vec<(Vec<str>, str)> = [
+        (["http", "--bogus"], "--bogus"), (["stats", "--bogus"], "--bogus"), (["stats", "-x"], "-x"),
+        (["http", "--bogus", "--help"], "--bogus"), (["--version", "--bogus"], "--bogus"),
+        (["http", "--log", "--upstream"], "--log"), (["mcp", "--log", "--"], "--log"),
+        (["inspect", "--limit="], "--limit"), (["http", "--upstream", ""], "--upstream"),
+        (["stats", ""], "log"), (["inspect"], "log"), (["mcp", "--", ""], "COMMAND"),
+    ]
+    for (args, reason) in bad {
+        let r = l.run(args, "", [])?
+        need(r.code() == 2 && r.err.contains(reason) && r.err.contains("Try: bproxy ") && r.out.is_empty(), "$args ended with ${r.code()}: ${r.err}")?
+    }
+    for name in ["", "http", "mcp", "stats", "inspect", "doctor", "torture-check"] {
+        let args: Vec<str> = if name.is_empty() { ["--help"] } else { [name.clone(), "--help"] }
+        let r = l.run(args, "", [])?
+        need(r.code() == 0 && r.err.is_empty() && r.out.starts_with("Use this instead of unmonitored HTTP/MCP calls")
+            && r.out.contains("bproxy $name") && r.out.contains("BPROXY_OFF=1") && r.out.contains("Exit codes:"), "$name --help ended with ${r.code()}")?
     }
     same("--version", l.run(["--version"], "", [])?.out, "bproxy $VERSION\n")?
     // Nobody listens here: the port was just given back.
@@ -478,7 +491,7 @@ pub fn check_refusals(l: Lab) -> str needs { std.sys.Net, std.os.Libc, std.sys.P
     need(r.status == 502 && r.text().contains("upstream_unreachable"), "an upstream that is down gives ${r.status}")?
     let off = l.run(["http", "--upstream", "http://127.0.0.1:1"], "", ["BPROXY_OFF=1"])?
     same_count("BPROXY_OFF=1 bproxy http", off.code(), 78)?
-    "12 wrong command lines exit with 2, all helps with 0, a dead upstream gives 502, BPROXY_OFF=1 gives 78"
+    "${wrong.len() + bad.len()} wrong command lines exit with 2, all helps with 0, a dead upstream gives 502, BPROXY_OFF=1 gives 78"
 }
 
 pub fn check_reports(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {

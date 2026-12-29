@@ -44,7 +44,7 @@ pub fn Breaker.note(mut b: Breaker, print: str, now: u64) {
     times.push(now)
     b.seen.insert(print.clone(), move times)
     if b.seen.len() > MAX_PRINTS {
-        let oldest: str = "${b.seen.key_view_at(0)}"
+        let oldest = b.seen.key_at(0) catch { std.NotFound { .. } => return }
         let _ = b.seen.remove(oldest)
     }
 }

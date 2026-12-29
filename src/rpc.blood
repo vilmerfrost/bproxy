@@ -49,6 +49,8 @@ pub fn Splitter.next(mut s: Splitter) -> Option<Piece> {
         s.skip -= size
         return .Some(Piece { raw: s.cut(size), huge: true })
     }
+    // A small capture limit must not split a partial Content-Length prefix.
+    if !s.skip_line && n < 15 && std.bytes.eq_ignore_ascii_case(s.buf.view_of(), 0, n, "content-length:"[0..n]) { return .None }
     if !s.skip_line && has_length_head(s.buf.view_of()) {
         let .Some(head) = head_end(s.buf.view_of(), s.looked) else {
             s.looked = n
@@ -68,7 +70,8 @@ pub fn Splitter.next(mut s: Splitter) -> Option<Piece> {
         s.skip_line = true
         return .Some(Piece { raw: s.cut(n), huge: true })
     }
-    if s.skip_line { s.skip_line = false; return .Some(Piece { raw: s.cut(nl + 1), huge: true }) }
+    s.framed = false
+    if s.skip_line || nl > s.cap { s.skip_line = false; return .Some(Piece { raw: s.cut(nl + 1), huge: true }) }
     let p = Piece { raw: s.cut(nl + 1), to: nl }
     if std.bytes.trim_ascii(p.json()).is_empty() { p.to = 0 }
     .Some(p)
@@ -78,7 +81,8 @@ pub fn Splitter.next(mut s: Splitter) -> Option<Piece> {
 pub fn Splitter.rest(mut s: Splitter) -> Option<Piece> {
     let n = s.buf.len()
     if n == 0 { return .None }
-    let huge = s.skip > 0 || s.skip_line
+    s.framed = false
+    let huge = s.skip > 0 || s.skip_line || n > s.cap
     .Some(Piece { raw: s.cut(n), to: if huge { 0 } else { n }, huge })
 }
 
