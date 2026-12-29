@@ -1,0 +1,83 @@
+namespace bproxy
+
+// Reads a log back: record by record for the reports, by request for a replay.
+
+/// A log line longer than this is no record of ours.
+const MAX_LINE: u64 = 268_435_456
+
+/// Hands every record of a log to `each`, in order. Answers how many lines were no records: a crash can cut the last one.
+pub fn read_log(path: str, each: (Record) -> ()) -> u64 needs { std.sys.Fs } fails { Trouble } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail io_trouble("cannot read the log", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let rest = std.bytes.Bytes.new()
+    let bad: u64 = 0
+    let looked: u64 = 0
+    while true {
+        let n = try { std.sys.Fs.read_some_max(fd, mut rest, 1_048_576)? } catch { e => fail io_trouble("cannot read the log", e) }
+        let at: u64 = 0
+        while true {
+            let nl = std.bytes.find_byte(rest.view_of(), std.num.max(at, looked), rest.len(), '\n')
+            if nl == rest.len() && (n > 0 || nl == at) { break }
+            let line = rest.view_range(at, nl)
+            if !std.bytes.trim_ascii(line).is_empty() {
+                match try std.json.decode_bytes<Record>(line) {
+                    .Ok(r) if r.kind == "http" || r.kind == "mcp" => each(r),
+                    .Ok(_) | .Err(_) => { bad += 1 },
+                }
+            }
+            at = std.num.min(nl + 1, rest.len())
+            looked = at
+        }
+        rest.consume(at)
+        looked = rest.len()
+        if n == 0 { break }
+        if rest.len() > MAX_LINE { fail Trouble { why: "a line of the log is too long" } }
+    }
+    bad
+}
+
+/// Recorded answers by request. The same request asked twice gets its answers in the order of the recording,
+/// then the last one again.
+pub struct Cassette {
+    pub takes: Vec<Record> = [],
+    priv by_key: Map<str, Vec<u64>>,
+    priv next: Map<str, u64>,
+}
+
+pub fn Cassette.empty() -> Cassette { Cassette { by_key: Map.new<str, Vec<u64>>(), next: Map.new<str, u64>() } }
+
+pub fn Cassette.load(path: str, kind: str) -> Cassette needs { std.sys.Fs } fails { Trouble } {
+    let c = Cassette.empty()
+    let _ = read_log(path) { r => c.take(r, kind) }?
+    if c.takes.is_empty() { fail Trouble { why: "the cassette holds nothing to replay for bproxy $kind" } }
+    c
+}
+
+priv fn Cassette.take(mut c: Cassette, r: Record, kind: str) {
+    // What the breaker answered was never the upstream's word.
+    if r.kind != kind || r.loop_tripped { return }
+    let at = c.takes.len()
+    c.takes.push(r.clone())
+    if r.key.is_empty() || (kind == "http" && r.status == 0) { return }
+    let list = c.by_key.remove(r.key) ?? Vec.new<u64>()
+    list.push(at)
+    c.by_key.insert(r.key.clone(), move list)
+}
+
+/// The place in `takes` of the next answer to `key`.
+pub fn Cassette.play(mut c: Cassette, key: str) -> Option<u64> {
+    let .Some(list) = c.by_key.get_view(key) else { return .None }
+    let turn = c.next.lookup(key) ?? 0
+    let at = list[std.num.min(turn, list.len() - 1)]
+    c.next.insert(key.clone(), turn + 1)
+    .Some(at)
+}
+
+/// The recorded body, or why there is none.
+pub fn taken_body(r: Record) -> Result<Vec<u8>, str> {
+    if r.body is .Some(text) { return .Ok(std.bytes.of_str(text)) }
+    if r.body_base64 is .Some(text) {
+        return match try std.enc.base64_decode_vec(text, .Standard) { .Ok(v) => .Ok(v), .Err(_) => .Err("the recorded body is damaged") }
+    }
+    if r.body_omitted.is_empty() { .Ok([]) } else { .Err(r.body_omitted.clone()) }
+}

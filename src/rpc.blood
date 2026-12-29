@@ -1,0 +1,191 @@
+namespace bproxy
+
+// JSON-RPC messages on a stream: where one ends, and what it says. Pure code. A message is passed on with
+// the very bytes it came with, framing included.
+
+/// A piece of the stream. `json` is the part of `raw` that holds the message; it is empty for blank lines and
+/// for the parts of a message that is too large to look at.
+pub struct Piece { pub raw: std.bytes.Bytes, pub from: u64 = 0, pub to: u64 = 0, pub huge: bool = false }
+
+pub fn Piece.json(p: Piece) -> [u8] { p.raw.view_range(p.from, p.to) }
+
+/// Cuts a stream into messages, one per line or each behind a `Content-Length` head.
+pub struct Splitter {
+    pub buf: std.bytes.Bytes,
+    pub cap: u64,
+    /// The peer uses `Content-Length` heads, so our own messages do too.
+    pub framed: bool = false,
+    priv looked: u64 = 0,
+    /// Bytes of a huge framed message that are still to come, or a huge line up to its end.
+    priv skip: u64 = 0,
+    priv skip_line: bool = false,
+}
+
+pub fn Splitter.new(cap: u64) -> Splitter { Splitter { buf: std.bytes.Bytes.new(), cap } }
+
+priv fn Splitter.cut(mut s: Splitter, size: u64) -> std.bytes.Bytes {
+    s.looked = 0
+    if size == s.buf.len() { return std.mem.replace(mut s.buf, std.bytes.Bytes.new()) }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(s.buf.view_range(0, size))
+    s.buf.consume(size)
+    out
+}
+
+priv fn has_length_head(d: [u8]) -> bool { d.len() >= 15 && std.bytes.eq_ignore_ascii_case(d, 0, 15, "content-length:") }
+
+/// The length that a head from 0 to `end` declares.
+priv fn framed_length(d: [u8], end: u64) -> Option<u64> {
+    let stop = std.bytes.find(d, 0, end, "\r\n")
+    number_in(std.bytes.trim_ascii(d[15..stop]))
+}
+
+/// The next whole piece, or `None` until more bytes come.
+pub fn Splitter.next(mut s: Splitter) -> Option<Piece> {
+    let n = s.buf.len()
+    if n == 0 { return .None }
+    if s.skip > 0 {
+        let size = std.num.min(s.skip, n)
+        s.skip -= size
+        return .Some(Piece { raw: s.cut(size), huge: true })
+    }
+    if !s.skip_line && has_length_head(s.buf.view_of()) {
+        let .Some(head) = head_end(s.buf.view_of(), s.looked) else {
+            s.looked = n
+            // No head is that long. Pass it on and let the other side complain.
+            return if n > MAX_HEAD { .Some(Piece { raw: s.cut(n) }) } else { .None }
+        }
+        let .Some(len) = framed_length(s.buf.view_of(), head) else { return .Some(Piece { raw: s.cut(head) }) }
+        s.framed = true
+        if len > s.cap { s.skip = head + len; return s.next() }
+        if n < head + len { s.looked = less(head, 4); return .None }
+        return .Some(Piece { raw: s.cut(head + len), from: head, to: head + len })
+    }
+    let nl = std.bytes.find_byte(s.buf.view_of(), s.looked, n, '\n')
+    if nl == n {
+        s.looked = n
+        if !s.skip_line && n <= s.cap { return .None }
+        s.skip_line = true
+        return .Some(Piece { raw: s.cut(n), huge: true })
+    }
+    if s.skip_line { s.skip_line = false; return .Some(Piece { raw: s.cut(nl + 1), huge: true }) }
+    let p = Piece { raw: s.cut(nl + 1), to: nl }
+    if std.bytes.trim_ascii(p.json()).is_empty() { p.to = 0 }
+    .Some(p)
+}
+
+/// What is left when the stream ends without a last newline.
+pub fn Splitter.rest(mut s: Splitter) -> Option<Piece> {
+    let n = s.buf.len()
+    if n == 0 { return .None }
+    let huge = s.skip > 0 || s.skip_line
+    .Some(Piece { raw: s.cut(n), to: if huge { 0 } else { n }, huge })
+}
+
+/// `next`, and at the end of the stream also what never got its newline.
+pub fn Splitter.take(mut s: Splitter, ended: bool) -> Option<Piece> {
+    if s.next() is .Some(p) { return .Some(p) }
+    if ended { s.rest() } else { .None }
+}
+
+pub fn frame_message(json: [u8], framed: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(json.len() + 32)
+    if framed { out.push_str("Content-Length: ${json.len()}\r\n\r\n") }
+    out.push_bytes(json)
+    if !framed { out.push_byte('\n') }
+    out
+}
+
+/// What the wiretap needs to know about a message.
+pub struct Rpc {
+    /// The id as it stands in the JSON, quotes included. Empty for a notification.
+    pub id: str = "",
+    pub method: str = "",
+    pub tool: str = "",
+    /// The fingerprint of a request without its id and `_meta`.
+    pub print: str = "",
+    pub is_answer: bool = false,
+    pub error: str = "",
+}
+
+/// The parts of `params` that make two requests the same: everything except `_meta`, where progress tokens live.
+priv fn each_param(params: std.json.Cursor, each: ([u8], [u8]) -> ()) fails { std.json.Bad } {
+    if params.kind()? != .Object { each("", params.raw()?); return }
+    let fields = params
+    while fields.next_field()? is .Some(f) { if !std.json.key_eq(f.key_raw, "_meta") { each(f.key_raw, f.value.raw()?) } }
+}
+
+priv fn result_error(result: std.json.Cursor) -> str fails { std.json.Bad } {
+    if result.kind()? != .Object { return "" }
+    let .Some(flag) = result.opt_field("isError")? else { return "" }
+    if flag.kind()? != .Bool || !flag.as_bool()? { return "" }
+    if result.opt_field("content")? is .Some(list) && list.kind()? == .Array {
+        let blocks = list
+        while blocks.next_elem()? is .Some(b) {
+            if b.kind()? == .Object && b.opt_field("text")? is .Some(t) && t.kind()? == .Str { return clip(t.as_str()?, 200) }
+        }
+    }
+    "the tool reported an error"
+}
+
+priv fn protocol_error(e: std.json.Cursor) -> str fails { std.json.Bad } {
+    if e.kind()? != .Object { return "error" }
+    let code = if e.opt_field("code")? is .Some(c) && c.kind()? == .Number { text_of(c.raw()?) } else { "?" }
+    let said = if e.opt_field("message")? is .Some(m) && m.kind()? == .Str { clip(m.as_str()?, 200) } else { "" }
+    "$code $said"
+}
+
+priv fn fill(json: [u8], mut r: Rpc) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    if root.kind()? != .Object { r.method = "batch"; return }
+    let p = Print.new()
+    while root.next_field()? is .Some(f) {
+        let v = f.value
+        if std.json.key_eq(f.key_raw, "id") { if v.kind()? != .Null { r.id = text_of(v.raw()?) } }
+        else if std.json.key_eq(f.key_raw, "method") { if v.kind()? == .Str { r.method = v.as_str()? } }
+        else if std.json.key_eq(f.key_raw, "params") {
+            if v.kind()? == .Object && v.opt_field("name")? is .Some(name) && name.kind()? == .Str { r.tool = name.as_str()? }
+            each_param(v) { key, raw => p.add(key); p.add(raw) }?
+        }
+        else if std.json.key_eq(f.key_raw, "result") { r.is_answer = true; if r.error.is_empty() { r.error = result_error(v)? } }
+        else if std.json.key_eq(f.key_raw, "error") { r.is_answer = true; r.error = protocol_error(v)? }
+    }
+    if r.method != "tools/call" { r.tool = "" }
+    if !r.is_answer { p.add(r.method); r.print = p.text("m:") }
+}
+
+/// `None` for text that is no JSON. It is passed on all the same.
+pub fn read_rpc(json: [u8]) -> Option<Rpc> {
+    let r = Rpc {}
+    let from = std.json.skip_ws(json, 0)
+    if from >= json.len() { return .None }
+    let done = try { fill(json[from..], mut r)?; true } catch { std.json.Bad { .. } => false }
+    if done { .Some(r) } else { .None }
+}
+
+/// The name under which a cassette keeps the answer to this request. The greeting names the version of the
+/// client, which has no influence on a recorded answer.
+pub fn rpc_key(json: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    let done = try {
+        let root = std.json.Cursor.new(json[std.json.skip_ws(json, 0)..])
+        let method = root.opt_str("method")? ?? ""
+        h.update("$method\n")
+        if method != "initialize" && root.opt_field("params")? is .Some(params) {
+            each_param(params) { key, raw => h.update(key); h.update("="); h.update(raw); h.update("\n") }?
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if done { hex_of(h.finish()) } else { "" }
+}
+
+/// `json` with another top-level id. Every other byte stays.
+pub fn with_id(json: [u8], id: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(json.len() + id.len())
+    let place = try { member_place(json, ["id"])? } catch { std.json.Bad { .. } => .None }
+    let .Some(at) = place else { out.push_bytes(json); return out }
+    out.push_bytes(json[0..at.0])
+    out.push_str(id)
+    out.push_bytes(json[at.1..])
+    out
+}

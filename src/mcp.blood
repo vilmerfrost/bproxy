@@ -1,0 +1,379 @@
+namespace bproxy
+
+// `bproxy mcp`: stands between an MCP client and its server and passes every message on. One loop waits for both
+// sides, so there are no locks and no hand-over between threads on the way of a message.
+
+const STDIN: u64 = 1
+const SERVER: u64 = 2
+const SIGNAL: u64 = 3
+/// A server that says nothing for this long after its client has left is told to go.
+const QUIET_NS: u64 = 5_000_000_000
+const GRACE_NS: u64 = 2_000_000_000
+
+pub struct McpPlan {
+    pub command: Vec<str> = [],
+    pub recorder: RecorderPlan = RecorderPlan {},
+    pub max_loops: u64 = 6,
+    pub window_ns: u64 = 300_000_000_000,
+    /// Messages larger than this pass unread and unrecorded.
+    pub capture: u64 = 16_777_216,
+}
+
+/// The one call that Blood's std has no name for.
+extern service PipeSys { fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe" }
+
+pub linear struct Pipe { pub read: std.os.Fd, pub write: std.os.Fd }
+
+/// A pipe whose ends close by themselves in every child.
+priv fn open_pipe() -> Pipe needs { PipeSys, std.os.Libc } fails { Trouble } {
+    let ends: [i32; 2] = [0i32; 2]
+    try {
+        let _ = PipeSys.pipe(mut ends)?
+        for fd in ends { let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)? }
+    } catch { std.os.Errno { code } => fail Trouble { why: "cannot make a pipe (errno $code)" } }
+    Pipe { read: std.os.from_raw(ends[0]), write: std.os.from_raw(ends[1]) }
+}
+
+/// A request that has no answer yet.
+priv struct Waiting { id: str, rpc: Rpc, request: Vec<u8>, req_bytes: u64, at_ns: i64, t0: u64, spent: u64 }
+
+/// The state of one session.
+pub struct Tap {
+    priv child: std.sys.IoChild,
+    priv poller: std.sys.Poller,
+    /// From the client, and from the server.
+    priv up: Splitter,
+    priv down: Splitter,
+    /// Bytes the server has not taken yet.
+    priv backlog: std.bytes.Bytes,
+    priv open_in: bool = true,
+    /// Standard input is a file or a device that no poller can watch. Reading it never waits.
+    priv plain_in: bool = false,
+    priv watched_in: bool = false,
+    priv waiting: Vec<Waiting> = [],
+    priv breaker: Breaker,
+    priv quiet_since: u64 = 0,
+}
+
+priv fn Tap.watch_in(mut t: Tap, on: bool) needs { std.sys.Poll } {
+    if t.plain_in || t.watched_in == on { return }
+    let done = try {
+        if on { std.sys.Poll.register(mut t.poller, 0, std.sys.Token { raw: STDIN }, std.sys.Interest.of(.Readable))? }
+        else { std.sys.Poll.deregister(mut t.poller, 0)? }
+    }
+    if done.is_ok() { t.watched_in = on } else if on { t.plain_in = true }
+}
+
+/// Hands bytes to the server without ever waiting for it.
+priv fn Tap.to_server(mut t: Tap, d: [u8]) needs { std.sys.Process } {
+    let at: u64 = 0
+    if t.backlog.is_empty() {
+        while at < d.len() {
+            match try t.child.write_some(d[at..]) {
+                .Ok(n) => { at += n },
+                .Err(e) if e.kind is .WouldBlock => break,
+                // It no longer listens. What it still says is passed on.
+                .Err(_) => { t.open_in = false; t.child.close_stdin(); return },
+            }
+        }
+    }
+    t.backlog.push_bytes(d[at..])
+}
+
+priv fn Tap.drain(mut t: Tap) needs { std.sys.Process } {
+    if t.backlog.is_empty() { return }
+    let rest = std.mem.replace(mut t.backlog, std.bytes.Bytes.new())
+    t.to_server(rest.view_of())
+}
+
+priv fn note(outbox: std.sync.Channel<Note>, plan: McpPlan, move n: RpcNote) {
+    if !plan.recorder.is_idle() { let _ = outbox.send(Note.Rpc(move n)) }
+}
+
+@derive(std.Json)
+priv struct LoopFacts { code: str = "loop_detected", tool: str, repeats: u64, window_s: u64 }
+
+priv fn json_text(s: str) -> str { std.json.encode(s) }
+
+/// The breaker's answer. A tool call gets a tool error, because that is what the model gets to read.
+priv fn loop_answer(r: Rpc, repeats: u64, window_s: u64) -> str {
+    let facts = std.json.encode(LoopFacts { tool: clean_text(r.tool), repeats, window_s })
+    let what = if r.tool.is_empty() { "The request '${clean_text(r.method)}'" } else { "The tool '${clean_text(r.tool)}'" }
+    let text = json_text("bproxy circuit breaker: $what failed $repeats times with the same input within $window_s s. This call was not sent. Change the input or the approach.")
+    if r.method == "tools/call" {
+        return "{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"result\":{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":true,\"_meta\":{\"bproxy\":$facts}}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"error\":{\"code\":-32050,\"message\":$text,\"data\":$facts}}"
+}
+
+/// A message from the client.
+priv fn Tap.from_client(mut t: Tap, plan: McpPlan, outbox: std.sync.Channel<Note>, move p: Piece, t0: u64)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let rpc: Option<Rpc> = if p.to > p.from { read_rpc(p.json()) } else { .None }
+    let .Some(r) = rpc else {
+        t.to_server(p.raw.view_of())
+        if p.huge { note(outbox, plan, RpcNote { at_ns: std.time.wall_ns(), from: "client", method: "oversized", req_bytes: p.raw.len(), omitted: "larger than the capture limit" }) }
+        return
+    }
+    let asks = !r.id.is_empty() && !r.is_answer
+    if asks && t.breaker.is_open(r.print, t0) {
+        let repeats = t.breaker.count(r.print, t0)
+        let answer = loop_answer(r, repeats, plan.window_ns / NS_PER_S)
+        std.sys.Stdio.write_out(frame_message(answer, t.up.framed).view_of())?
+        t.breaker.trips += 1
+        note(outbox, plan, RpcNote {
+            at_ns: std.time.wall_ns(), from: "exchange", method: r.method.clone(), tool: r.tool.clone(), request: p.json().to_vec(), response: std.bytes.of_str(answer),
+            req_bytes: p.raw.len(), res_bytes: answer.len(), elapsed_ns: std.sys.Clock.now() - t0, error: "loop_detected", tripped: true,
+        })
+        return
+    }
+    t.to_server(p.raw.view_of())
+    let spent = std.sys.Clock.now() - t0
+    if asks {
+        t.waiting.push(Waiting { id: r.id.clone(), rpc: r, request: p.json().to_vec(), req_bytes: p.raw.len(), at_ns: std.time.wall_ns(), t0, spent })
+    } else {
+        note(outbox, plan, RpcNote {
+            at_ns: std.time.wall_ns(), from: "client", method: if r.is_answer { "answer" } else { r.method.clone() }, request: p.json().to_vec(), req_bytes: p.raw.len(), overhead_ns: spent,
+        })
+    }
+}
+
+/// A message from the server.
+priv fn Tap.from_server(mut t: Tap, plan: McpPlan, outbox: std.sync.Channel<Note>, move p: Piece, t0: u64)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    std.sys.Stdio.write_out(p.raw.view_of())?
+    let sent = std.sys.Clock.now()
+    let rpc: Option<Rpc> = if p.to > p.from { read_rpc(p.json()) } else { .None }
+    let .Some(r) = rpc else {
+        if p.huge { note(outbox, plan, RpcNote { at_ns: std.time.wall_ns(), from: "server", method: "oversized", res_bytes: p.raw.len(), omitted: "larger than the capture limit" }) }
+        return
+    }
+    if !r.is_answer {
+        note(outbox, plan, RpcNote { at_ns: std.time.wall_ns(), from: "server", method: r.method, response: p.json().to_vec(), res_bytes: p.raw.len(), overhead_ns: sent - t0 })
+        return
+    }
+    let i: u64 = 0
+    while i < t.waiting.len() && t.waiting[i].id != r.id { i += 1 }
+    if i == t.waiting.len() {
+        note(outbox, plan, RpcNote { at_ns: std.time.wall_ns(), from: "server", method: "answer", response: p.json().to_vec(), res_bytes: p.raw.len(), overhead_ns: sent - t0 })
+        return
+    }
+    let w = t.waiting.remove(i) catch { std.NotFound { .. } => return }
+    if r.error.is_empty() { t.breaker.forget(w.rpc.print) } else { t.breaker.note(w.rpc.print, sent) }
+    note(outbox, plan, RpcNote {
+        at_ns: w.at_ns, from: "exchange", method: w.rpc.method, tool: w.rpc.tool, request: w.request, response: p.json().to_vec(),
+        req_bytes: w.req_bytes, res_bytes: p.raw.len(), elapsed_ns: sent - w.t0, overhead_ns: w.spent + (sent - t0), error: r.error,
+    })
+}
+
+/// Reads what the client sent. `false` at the end of its stream.
+priv fn Tap.read_client(mut t: Tap, plan: McpPlan, outbox: std.sync.Channel<Note>) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    // A client may have made the stream non-blocking. Nothing there is not the end.
+    let n = std.sys.Stdio.read_in(mut t.up.buf) catch { e => if e.kind is .WouldBlock { return true } else { 0 } }
+    let t0 = std.sys.Clock.now()
+    while t.up.take(n == 0) is .Some(p) { t.from_client(plan, outbox, p, t0)? }
+
+    n > 0
+}
+
+priv fn Tap.read_server(mut t: Tap, plan: McpPlan, outbox: std.sync.Channel<Note>, pipe: std.os.Fd) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let n = std.sys.Fs.read_some_max(pipe, mut t.down.buf, 262_144) catch { std.sys.IoError { .. } => 0 }
+    let t0 = std.sys.Clock.now()
+    while t.down.take(n == 0) is .Some(p) { t.from_server(plan, outbox, p, t0)? }
+
+    n > 0
+}
+
+/// Passes messages on until the server has closed its output, or it is time to end it.
+priv fn Tap.run(mut t: Tap, plan: McpPlan, outbox: std.sync.Channel<Note>, pipe: std.os.Fd, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError }
+{
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let deadline: u64 = 0
+    while true {
+        // A server that is slow to read stops its client too, instead of filling our memory.
+        t.watch_in(t.open_in && t.backlog.is_empty())
+        let now = std.sys.Clock.now()
+        if deadline > 0 && now >= deadline { return }
+        if !t.open_in && t.waiting.is_empty() && deadline == 0 && now > t.quiet_since + QUIET_NS {
+            deadline = now + GRACE_NS
+            tolerate(try std.sys.Process.kill(t.child.pid().to_u64(), std.os.SIGTERM))
+        }
+        let eager = t.plain_in && t.open_in && t.backlog.is_empty()
+        let wait: u64 = if eager { 0 } else if !t.backlog.is_empty() { NS_PER_MS } else { 250 * NS_PER_MS }
+        let _ = std.sys.Poll.wait(mut t.poller, mut events, .Some(wait))?
+        let client = eager
+        let server = false
+        for e in events {
+            if e.token.raw == STDIN { client = true }
+            if e.token.raw == SERVER { server = true }
+        }
+        t.drain()
+        if server {
+            t.quiet_since = std.sys.Clock.now()
+            if !t.read_server(plan, outbox, pipe)? { return }
+        }
+        if client && !t.read_client(plan, outbox)? {
+            t.watch_in(false)
+            t.open_in = false
+            t.quiet_since = std.sys.Clock.now()
+        }
+        // The server hears of the end once it has everything that came before.
+        if !t.open_in && t.backlog.is_empty() { t.child.close_stdin() }
+        while (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) {
+            if deadline > 0 { return }
+            deadline = std.sys.Clock.now() + GRACE_NS
+            tolerate(try std.sys.Process.kill(t.child.pid().to_u64(), std.os.SIGTERM))
+        }
+    }
+}
+
+priv fn exit_status(e: std.sys.Exit) -> u8 {
+    match e { .Code { code } => code, .Signal { number } => 128 + (number & 127), .Unknown => 1 }
+}
+
+priv fn start_server(plan: McpPlan, move w: std.os.Fd) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let cmd = std.sys.command(plan.command[0])
+    for arg in plan.command.slice(1, plan.command.len()) { cmd.args.push(arg.clone()) }
+    // The child writes into our pipe directly, so that one poller can wait for everything.
+    let out = std.sys.Stream.File { path: "/dev/fd/${w.borrow().raw_fd()}" }
+    defer std.sys.Fs.close_quiet(move w)
+    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: out, stderr: .Inherit, own_group: true, reset_sigpipe: true })? } catch {
+        e => fail io_trouble("cannot start the MCP server", e)
+    }
+}
+
+/// Runs the server behind the wiretap and answers its exit status.
+pub fn run_mcp(plan: McpPlan, signals: std.sys.SignalWatcher)
+    -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc, PipeSys } fails { Trouble }
+{
+    let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
+    defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+    std.sys.Process.ignore_sigpipe()
+    let poller = try { std.sys.Poll.open()? } catch { e => fail io_trouble("cannot wait for messages", e) }
+    let Pipe { read, write } = open_pipe()?
+    defer std.sys.Fs.close_quiet(move read)
+    let child = start_server(plan, move write)?
+    let t = Tap {
+        child: move child, poller, up: Splitter.new(plan.capture), down: Splitter.new(plan.capture), backlog: std.bytes.Bytes.new(),
+        breaker: Breaker.new(plan.max_loops, plan.window_ns), quiet_since: std.sys.Clock.now(),
+    }
+    // kqueue never reports the end of a file.
+    if std.sys.Stdio.stdin_stat() is .Some(st) && st.kind == .File { t.plain_in = true }
+    let outbox = std.sync.Channel.new<Note>(4096)
+    defer std.sync.Channel.release(move outbox)
+    let failed: Option<std.sys.IoError> = .None
+    scope {
+        let recorder = fork { run_recorder(plan.recorder, log, outbox) }
+        failed = try {
+            std.sys.Poll.register_fd(mut t.poller, read.borrow(), std.sys.Token { raw: SERVER }, std.sys.Interest.of(.Readable))?
+            if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+                std.sys.Poll.register_fd(mut t.poller, fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable))?
+            }
+            t.run(plan, outbox, read, signals)?
+            .None
+        } catch { e => .Some(e) }
+        for w in t.waiting {
+            note(outbox, plan, RpcNote {
+                at_ns: w.at_ns, from: "exchange", method: w.rpc.method.clone(), tool: w.rpc.tool.clone(), request: w.request.clone(), req_bytes: w.req_bytes,
+                elapsed_ns: std.sys.Clock.now() - w.t0, error: "no answer", omitted: "no answer came",
+            })
+        }
+        std.sync.Channel.close(outbox)
+        std.tasks.Task.join_ok(move recorder)
+    }
+    let status = t.finish()
+    if failed is .Some(e) {
+        // A client that no longer reads is the usual end of a session.
+        if !(e.kind is .BrokenPipe) { fail io_trouble("the session broke off", e) }
+    }
+    status
+}
+
+/// Ends the server if it has not ended, together with everything it started.
+priv fn Tap.finish(move t: Tap) -> u8 needs { std.sys.Process, std.sys.Poll } {
+    let Tap { child, poller, up: _, down: _, backlog: _, open_in: _, plain_in: _, watched_in: _, waiting: _, breaker: _, quiet_since: _ } = move t
+    tolerate(try std.sys.Poll.close(mut poller))
+    child.close_stdin()
+    let ended = child.wait_within(GRACE_NS) catch { std.sys.IoError { .. } => .None }
+    std.sys.IoChild.abort(move child)
+    match ended { .Some(e) => exit_status(e), .None => 143 }
+}
+
+/// Answers from a cassette. No server is started.
+pub fn replay_mcp(plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
+    let tape = Cassette.load(path, "mcp")?
+    let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
+    defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+    let outbox = std.sync.Channel.new<Note>(4096)
+    defer std.sync.Channel.release(move outbox)
+    let failed: Option<std.sys.IoError> = .None
+    scope {
+        let recorder = fork { run_recorder(plan.recorder, log, outbox) }
+        failed = try { replay_all(plan, mut tape, outbox)?; .None } catch { e => .Some(e) }
+        std.sync.Channel.close(outbox)
+        std.tasks.Task.join_ok(move recorder)
+    }
+    if failed is .Some(e) && !(e.kind is .BrokenPipe) { fail io_trouble("the replay broke off", e) }
+}
+
+priv fn replay_all(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<Note>) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = Splitter.new(plan.capture)
+    let going = true
+    while going {
+        going = std.sys.Stdio.read_in(mut s.buf)? > 0
+        let t0 = std.sys.Clock.now()
+        while s.take(!going) is .Some(p) {
+            if p.to > p.from && read_rpc(p.json()) is .Some(r) && !r.id.is_empty() && !r.is_answer {
+                replay_one(plan, mut tape, outbox, p, r, s.framed, t0)?
+            }
+        }
+    }
+}
+
+priv fn replay_one(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<Note>, p: Piece, r: Rpc, framed: bool, t0: u64)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let error = "replay_miss"
+    let omitted = "the cassette has no answer to this request"
+    let answer: Option<std.bytes.Bytes> = .None
+    if tape.play(rpc_key(p.json())) is .Some(at) {
+        // Notifications that came right before this answer come again.
+        let from = at
+        while from > 0 && tape.takes[from - 1].from == "server" && tape.takes[from - 1].method.starts_with("notifications/") { from -= 1 }
+        for i in from..at { if tape.takes[i].body is .Some(text) { std.sys.Stdio.write_out(frame_message(text, framed).view_of())? } }
+        match taken_body(tape.takes[at]) {
+            .Ok(body) => { if !body.is_empty() { answer = .Some(with_id(body, r.id)); error = tape.takes[at].error.clone(); omitted = "" } },
+            .Err(why) => { omitted = why },
+        }
+    }
+    let out = answer ?? std.bytes.Bytes.from_vec(std.bytes.of_str(
+        "{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"error\":{\"code\":-32051,\"message\":${json_text("bproxy replay: $omitted")},\"data\":{\"code\":\"replay_miss\"}}}"))
+    std.sys.Stdio.write_out(frame_message(out.view_of(), framed).view_of())?
+    note(outbox, plan, RpcNote {
+        at_ns: std.time.wall_ns(), from: "exchange", method: r.method.clone(), tool: r.tool.clone(), request: p.json().to_vec(), response: out.view_of().to_vec(),
+        req_bytes: p.raw.len(), res_bytes: out.len(), elapsed_ns: std.sys.Clock.now() - t0, error, replayed: true,
+    })
+}
+
+/// `BPROXY_OFF=1`: the server gets our own streams and nobody listens in. Signals still reach it.
+pub fn pass_through(command: Vec<str>, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Process, std.sys.Signals } fails { Trouble } {
+    let cmd = std.sys.command(command[0])
+    for arg in command.slice(1, command.len()) { cmd.args.push(arg.clone()) }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })? } catch {
+        e => fail io_trouble("cannot start the MCP server", e)
+    }
+    let ended: Option<std.sys.Exit> = .None
+    while ended.is_none() {
+        ended = child.wait_within(50 * NS_PER_MS) catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        while (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(s)) { tolerate(try std.sys.Process.kill(child.pid().to_u64(), s.number())) }
+    }
+    std.sys.IoChild.abort(move child)
+    exit_status(ended ?? .Unknown)
+}

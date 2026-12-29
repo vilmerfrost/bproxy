@@ -1,0 +1,19 @@
+Package {
+    name: "bproxy"
+    version: "1.0.0"
+    toolchain: "0.0.26"
+    entry: "bproxy.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["pipe"] }
+    deps: [
+        Dep {
+            name: "bsafe"
+            source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }
+            caps: [.Fs]
+        }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

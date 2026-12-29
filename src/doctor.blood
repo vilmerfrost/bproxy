@@ -1,0 +1,56 @@
+namespace bproxy
+
+// `bproxy doctor`: whether this machine has what the proxies need. It starts nothing and calls nobody.
+
+@derive(std.Json)
+pub struct Finding { pub name: str, pub ok: bool, pub detail: str }
+
+@derive(std.Json)
+pub struct Health { pub ok: bool, pub version: str, pub off: bool, pub checks: Vec<Finding> }
+
+priv fn probe_loopback() -> Finding needs { std.sys.Net } {
+    let done = try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.local_port(fd)?
+    }
+    match done {
+        .Ok(_) => Finding { name: "loopback", ok: true, detail: "a port on 127.0.0.1 can be opened" },
+        .Err(e) => Finding { name: "loopback", ok: false, detail: std.sys.IoKind.message(e.kind) },
+    }
+}
+
+priv fn probe_private_file(dir: str) -> Finding needs { std.sys.Fs } {
+    let path = std.path.join(dir, ".bproxy-doctor-${std.perf.now_ns()}")
+    let done = try {
+        write_private(path, "{}\n")?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        std.sys.Fs.stat(path)?.mode & 0o777
+    }
+    match done {
+        .Ok(0o600) => Finding { name: "private_files", ok: true, detail: "files are written with mode 0600" },
+        .Ok(_) => Finding { name: "private_files", ok: false, detail: "the temporary folder does not keep file modes" },
+        .Err(e) => Finding { name: "private_files", ok: false, detail: std.sys.IoKind.message(e.kind) },
+    }
+}
+
+priv fn probe_roots() -> Finding needs { std.sys.TlsRoots } {
+    match try tls.TrustStore.system() {
+        .Ok(t) if t.len() > 0 => Finding { name: "tls_roots", ok: true, detail: "${t.len()} root certificates" },
+        .Ok(_) | .Err(_) => Finding { name: "tls_roots", ok: false, detail: "no root certificates: https upstreams will not work" },
+    }
+}
+
+priv fn probe_redaction() -> Finding {
+    let kept = clean_text("Authorization: Bearer sk-ant-doctor-0123456789abcdef")
+    let good = !kept.contains("0123456789abcdef")
+    Finding { name: "redaction", ok: good, detail: if good { "a sample token is taken out" } else { "a sample token came through" } }
+}
+
+pub fn examine(off: bool) -> Health needs { std.sys.Net, std.sys.Fs, std.sys.TlsRoots, std.sys.Env } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let checks: Vec<Finding> = [probe_loopback(), probe_private_file(dir), probe_roots(), probe_redaction()]
+    let ok = true
+    for c in checks { if !c.ok { ok = false } }
+    Health { ok, version: VERSION.clone(), off, checks }
+}

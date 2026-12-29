@@ -1,0 +1,68 @@
+namespace bproxy
+
+pub const VERSION: str = "1.0.0"
+pub const NS_PER_MS: u64 = 1_000_000
+pub const NS_PER_S: u64 = 1_000_000_000
+
+/// Something the user has to know about: a bad option, a port in use, a file that cannot be opened.
+pub struct Trouble { pub why: str, pub exit: u8 = 1 }
+
+pub fn usage_error(why: str) -> Trouble { Trouble { why: why.clone(), exit: 2 } }
+
+pub fn io_trouble(what: str, e: std.sys.IoError) -> Trouble {
+    let at = if e.path.is_empty() { "" } else { " (${e.path})" }
+    Trouble { why: "$what$at: ${std.sys.IoKind.message(e.kind)}" }
+}
+
+pub fn lower(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in s { out.push_byte(std.text.ascii_lower(b)) }
+    out.into_str_lossy()
+}
+
+pub fn same_word(a: [u8], b: str) -> bool { a.len() == b.len() && std.bytes.eq_ignore_ascii_case(a, 0, a.len(), b) }
+
+pub fn holds(d: [u8], needle: str) -> bool { std.bytes.find(d, 0, d.len(), needle) < d.len() }
+
+pub fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+pub fn hex_of(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len() * 2)
+    for b in d { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+/// Milliseconds with three decimals, so the JSON stays short.
+pub fn ms_of(ns: u64) -> f64 { (ns / 1000).to_f64() / 1000.0 }
+
+pub fn round2(x: f64) -> f64 { (x * 100.0 + (if x < 0.0 { -0.5 } else { 0.5 })).to_i64().to_f64() / 100.0 }
+
+/// Nearest-rank percentile of values sorted from low to high.
+pub fn percentile(sorted: Vec<f64>, pct: u64) -> f64 {
+    let n = sorted.len()
+    if n == 0 { return 0.0 }
+    let rank = (pct * n + 99) / 100
+    sorted[std.num.clamp(rank, 1, n) - 1]
+}
+
+pub fn sort_numbers(mut xs: Vec<f64>) {
+    xs.sort_by { (a: f64, b: f64) -> std.Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+}
+
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn rfc3339(ns: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns }) }
+
+pub fn number_in(d: [u8]) -> Option<u64> {
+    if d.is_empty() || d.len() > 18 { return .None }
+    let n: u64 = 0
+    for b in d {
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// For the few steps whose failure changes nothing: a socket that is closed anyway, a process that has ended
+/// already. Writing this name down is the decision that nobody has to hear about it.
+pub fn tolerate<T, E>(_r: Result<T, E>) {}

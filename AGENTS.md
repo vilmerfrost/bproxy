@@ -1,0 +1,61 @@
+# AGENTS.md: `bproxy` v1.0.0
+
+## Rule #1: run `blood guide` first
+
+Before you write or edit Blood code, run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide ffi` and
+`blood guide list`, and `blood show <symbol>` for every signature you use. Never guess Rust, Zig or Go syntax.
+
+## Use it
+
+- `bproxy http --upstream URL --log FILE`, then point the client's base URL at the address on standard error.
+- `bproxy mcp --log FILE -- COMMAND` in front of an MCP server. Standard output belongs to the protocol.
+- `bproxy stats LOG --json` first, then `bproxy inspect LOG --errors-only --json`. Do not read the log itself: lines hold whole answers.
+- A `508` or a tool error that starts with `bproxy circuit breaker` means that you repeat yourself. Change the approach.
+
+## Layout
+
+| File | Holds |
+|---|---|
+| `src/main.blood` | The only `provide { std.sys.Host }` outside tests |
+| `src/cli.blood`, `src/args.blood` | Commands, options, help, exit status |
+| `src/server.blood` | Accept loop, connection limit, shutdown |
+| `src/http.blood` | One client connection: hear, ask, relay, replay, refuse |
+| `src/link.blood`, `src/trust.blood` | The upstream connection, plain or TLS |
+| `src/wire.blood` | HTTP/1.1 heads, body framing, URLs. Pure |
+| `src/usage.blood` | First token, tokens, model and error of an answer. Pure |
+| `src/breaker.blood` | Fingerprints and their counts. Pure |
+| `src/mcp.blood`, `src/rpc.blood` | The stdio wiretap; message framing and JSON-RPC (pure) |
+| `src/places.blood` | Byte positions in a JSON text. `Cursor.offset()` counts from its own slice, not from the document |
+| `src/record.blood` | The log line, and the recorder task that owns all writes |
+| `src/scrub.blood` | Redaction |
+| `src/quota.blood` | Rate-limit headers to a schema 1 snapshot |
+| `src/cassette.blood`, `src/report.blood`, `src/doctor.blood` | Replay, `stats` and `inspect`, `doctor` |
+| `src/lab*.blood`, `src/mock.blood`, `src/torture*.blood` | The torture suite. `bproxy mock-mcp` is its MCP server and stays out of the help |
+
+## Rules for changes
+
+- **0% Python.** Blood only: no other language, wrapper or test script.
+- Functions stay at 450 lines or less, with the smallest `needs` that works. No `provide` in library code.
+- **Nothing is written before `scrub.blood` has seen it.** Only `run_recorder` writes, and only from a `Record`. Request headers never enter
+  an `Exchange`. Errors on standard error name no header values, URLs with queries or bodies.
+- Bytes go out before they are parsed. A parser that fails skips; it never changes or holds back an answer.
+- Nothing slow on the way of an answer: hashing, cleaning and disk belong to the recorder.
+- `wire.blood` refuses what two parties could read in two ways. Do not make it more generous.
+- An answer to a refused client goes through `linger`. Closing a socket with unread bytes destroys the answer.
+- No random bytes, no TLS. Never put a fixed seed in `link.blood`.
+- A replay never reaches the network. A miss is an error.
+- `tolerate(try ...)` marks a failure that changes nothing. Everything else is reported.
+- The breaker counts failures and tool rounds, never plain successes.
+- No personal paths, private names or real secrets. Planted secrets in tests hold the word `SECRET`.
+- README.md changes with the behavior, in the same commit.
+
+## Before you commit
+
+```sh
+blood check && blood lint && blood test
+blood build --release -o ./bproxy && ./bproxy torture-check --all   # 24/24
+bsynth scan --repo . --json                                         # 0 hazards
+```
+
+`--only N` runs one check. Checks do not share files or ports and can run side by side, except 2, 3, 17 and 20, which measure time.
+Linux needs `clang` and `lld` for `blood test` and `blood build`.

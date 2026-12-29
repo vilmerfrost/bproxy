@@ -1,0 +1,351 @@
+namespace bproxy
+
+// The bench of the torture suite: this program as a child process, a scripted upstream on a real socket, and a
+// client that sees every byte with the time it came.
+
+pub struct Flaw { pub why: str }
+
+pub fn need(good: bool, why: str) fails { Flaw } { if !good { fail Flaw { why: why.clone() } } }
+
+pub fn flaw_io(what: str, e: std.sys.IoError) -> Flaw { Flaw { why: io_trouble(what, e).why } }
+
+pub struct Lab { pub program: str, pub root: str }
+
+pub fn Lab.path(l: Lab, name: str) -> str { "${l.root}/$name" }
+
+pub struct Ran { pub status: std.sys.Exit, pub out: str, pub err: str }
+
+pub fn Ran.code(r: Ran) -> u64 { match r.status { .Code { code } => code.to_u64(), .Signal { number } => 1000 + number.to_u64(), .Unknown => 9999 } }
+
+pub fn Lab.command(l: Lab, args: Vec<str>, env: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(l.program)
+    for a in args { cmd.args.push(a.clone()) }
+    let all: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() { if key != "BPROXY_OFF" { all.push("$key=$value") } }
+    for e in env { all.push(e.clone()) }
+    cmd.env = .Some(move all)
+    cmd
+}
+
+/// Runs this program to its end. `input` goes to its standard input.
+pub fn Lab.run(l: Lab, args: Vec<str>, input: [u8], env: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Env } fails { Flaw } {
+    let cmd = l.command(args, env)
+    cmd.timeout_ns = 60 * NS_PER_S
+    try {
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        // A program that ends early closes its input. Its status tells why.
+        if (try c.write_all(input)) is .Err(e) && !(e.kind is .BrokenPipe) { std.sys.IoChild.abort(move c); fail e.clone() }
+        c.close_stdin()
+        let o = std.sys.IoChild.close(move c)?
+        Ran { status: o.status, out: o.stdout, err: o.stderr }
+    } catch { e => fail flaw_io("cannot run bproxy", e) }
+}
+
+/// A running child of this program.
+pub linear struct Running { pub child: std.sys.IoChild, pub port: u16, pub said: std.bytes.Bytes }
+
+/// Starts `bproxy http` on a free port and waits until it listens.
+pub fn Lab.serve(l: Lab, args: Vec<str>) -> Running needs { std.sys.Process, std.sys.Env } fails { Flaw } {
+    let full: Vec<str> = ["http", "--listen", "127.0.0.1:0"]
+    for a in args { full.push(a.clone()) }
+    let child = try { std.sys.spawn_io(l.command(full, []), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })? }
+        catch { e => fail flaw_io("cannot start bproxy http", e) }
+    let said = std.bytes.Bytes.new()
+    let port: u64 = 0
+    while port == 0 {
+        let n = child.read_stderr_within(mut said, 20 * NS_PER_S) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { std.sys.IoChild.abort(move child); fail Flaw { why: "bproxy http did not start: ${text_of(said.view_of())}" } }
+        let d = said.view_of()
+        let at = std.bytes.find(d, 0, d.len(), "http://127.0.0.1:")
+        let end = std.bytes.find_byte(d, std.num.min(at + 17, d.len()), d.len(), ' ')
+        if end < d.len() { port = number_in(d[at + 17..end]) ?? 0 }
+    }
+    Running { child: move child, port: port.to_u16(), said }
+}
+
+/// Asks the proxy to stop and answers how it ended and how long that took.
+pub fn Running.stop(move r: Running) -> (std.sys.Exit, u64) needs { std.sys.Process } fails { Flaw } {
+    let Running { child, port: _, said: _ } = move r
+    let began = std.perf.now_ns()
+    tolerate(try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM))
+    let ended = child.wait_within(10 * NS_PER_S) catch { std.sys.IoError { .. } => .None }
+    let took = std.perf.now_ns() - began
+    std.sys.IoChild.abort(move child)
+    let .Some(e) = ended else { fail Flaw { why: "bproxy did not stop within ten seconds" } }
+    (e, took)
+}
+
+/// Whether a process with this id is there.
+pub fn is_alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Flaw } {
+    try { text_of(std.sys.Fs.read(path)?) } catch { e => fail flaw_io("cannot read", e) }
+}
+
+/// The records of a log, once there are `count` of them. The recorder works behind the answers.
+pub fn wait_records(path: str, count: u64) -> Vec<Record> needs { std.sys.Fs, std.sys.Clock } fails { Flaw } {
+    let all: Vec<Record> = []
+    for _ in 0..500 {
+        all.clear()
+        tolerate(try read_log(path) { r => all.push(r.clone()) })
+        if all.len() >= count { return all }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail Flaw { why: "expected $count records, found ${all.len()}" }
+}
+
+/// One answer as it reached the client.
+pub struct Reply {
+    pub status: u64 = 0,
+    pub head: str = "",
+    /// The bytes after the head, chunk framing included.
+    pub raw: std.bytes.Bytes,
+    pub body: std.bytes.Bytes,
+    pub whole: bool = false,
+    /// Nanoseconds from the request to the first byte of the body and to its end.
+    pub first_ns: u64 = 0,
+    pub last_ns: u64 = 0,
+}
+
+pub fn Reply.text(r: Reply) -> str { text_of(r.body.view_of()) }
+
+pub linear struct Client { fd: std.os.Fd, rx: std.bytes.Bytes }
+
+pub fn Client.connect(port: u16) -> Client needs { std.sys.Net } fails { Flaw } {
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))? } catch { e => fail flaw_io("cannot connect", e) }
+    Client { fd: move fd, rx: std.bytes.Bytes.new() }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, rx: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Client.send(mut c: Client, d: [u8]) needs { std.sys.Net } fails { Flaw } {
+    try { std.sys.Net.send(c.fd, d)? } catch { e => fail flaw_io("cannot send", e) }
+}
+
+
+
+/// Ten seconds without a byte count as the end, so that a proxy that hangs fails its check soon.
+priv fn Client.more(mut c: Client) -> u64 needs { std.os.Libc } {
+    std.sys.read_fd_within(c.fd.borrow().raw_fd(), "the proxy", mut c.rx, 10 * NS_PER_S, false) catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Reads one answer. An answer that is cut off comes back with `whole == false`.
+pub fn Client.receive(mut c: Client, method: str) -> Reply needs { std.os.Libc } fails { Flaw } {
+    let began = std.perf.now_ns()
+    let r = Reply { raw: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+    let size: u64 = 0
+    while size == 0 {
+        if head_end(c.rx.view_of(), 0) is .Some(n) { size = n; break }
+        let n = c.more()
+        if n == 0 { fail Flaw { why: "the connection ended before an answer came" } }
+    }
+    let h = parse_response(c.rx.view_range(0, size)) catch { BadHead { why } => fail Flaw { why: "the answer head is damaged: $why" } }
+    r.status = h.status
+    r.head = text_of(c.rx.view_range(0, size))
+    c.rx.consume(size)
+    let track = Body.new(response_framing(h, method) catch { BadHead { why } => fail Flaw { why } })
+    while !track.done && !track.broken {
+        let used = track.feed(c.rx.view_of(), mut r.body)
+        if used > 0 && r.first_ns == 0 { r.first_ns = std.perf.now_ns() - began }
+        r.raw.push_bytes(c.rx.view_range(0, used))
+        c.rx.consume(used)
+        if track.done { break }
+        let n = c.more()
+        if n == 0 { track.done = track.framing == .UntilClose; break }
+    }
+    r.last_ns = std.perf.now_ns() - began
+    r.whole = track.done
+    r
+}
+
+pub fn request(method: str, target: str, extra: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 512)
+    out.push_str("$method $target HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n$extra")
+    if body.len() > 0 || method == "POST" { out.push_str("Content-Length: ${body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// One request on a connection of its own.
+pub fn fetch(port: u16, method: str, target: str, extra: str, body: [u8]) -> Reply needs { std.sys.Net, std.os.Libc } fails { Flaw } {
+    let c = Client.connect(port)?
+    defer Client.close(move c)
+    c.send(request(method, target, extra, body).view_of())?
+    c.receive(method)?
+}
+
+/// What the scripted upstream saw.
+pub struct Seen { pub heads: Vec<str> = [], pub bodies: Vec<str> = [], pub hangups: u64 = 0, pub connections: u64 = 0 }
+
+/// The scripted upstream. The path of a request says what it answers.
+pub struct Upstream { pub port: u16, pub seen: Mutex<Seen>, pub stop: Atomic<bool>, priv listener: std.os.Fd }
+
+pub fn Upstream.open() -> Upstream needs { std.sys.Net } fails { Flaw } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let port = std.sys.Net.local_port(fd)?
+        Upstream { port, seen: Mutex.new(Seen {}), stop: Atomic.new(false), listener: move fd }
+    } catch { e => fail flaw_io("cannot open the scripted upstream", e) }
+}
+
+pub fn Upstream.close(move u: Upstream) needs { std.sys.Net } {
+    let Upstream { port: _, seen, stop: _, listener } = move u
+    let _ = Mutex.into_inner(move seen)
+    std.sys.Net.close_quiet(move listener)
+}
+
+pub fn Upstream.url(u: Upstream) -> str { "http://127.0.0.1:${u.port}" }
+pub fn Upstream.count(u: Upstream) -> u64 { u.seen.with { mut s => s.heads.len() } }
+pub fn Upstream.hangups(u: Upstream) -> u64 { u.seen.with { mut s => s.hangups } }
+pub fn Upstream.end(u: Upstream) { u.stop.store(true, std.sync.Ordering.Release) }
+
+priv fn tell(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } { (try std.sys.Net.send(fd, text)).is_ok() }
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+/// One chunk that holds one event.
+pub fn chunk(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    out.push_hex(text.len(), 1, .Lower)
+    out.push_str("\r\n$text\r\n")
+    out.into_str_lossy()
+}
+
+pub fn event(json: str) -> str { "event: message\ndata: $json\n\n" }
+
+pub const LIMITS: str = "anthropic-ratelimit-requests-limit: 1000\r\nanthropic-ratelimit-requests-remaining: 900\r\nanthropic-ratelimit-requests-reset: 2099-01-01T00:00:00Z\r\nanthropic-ratelimit-tokens-limit: 80000\r\nanthropic-ratelimit-tokens-remaining: 20000\r\nanthropic-ratelimit-tokens-reset: 2099-01-01T00:01:00Z\r\n"
+
+const STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nrequest-id: req_1\r\n"
+
+pub fn claude_start(input: u64) -> str {
+    event("{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sample-1\",\"content\":[],\"usage\":{\"input_tokens\":$input,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":5,\"output_tokens\":1}}}")
+}
+
+pub fn claude_delta(text: str) -> str { event("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}}") }
+
+pub fn claude_end(output: u64) -> str {
+    event("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":$output}}")
+}
+
+priv fn json_answer(fd: std.os.Fd, status: str, extra: str, body: str) -> bool needs { std.sys.Net } {
+    tell(fd, "HTTP/1.1 $status\r\nContent-Type: application/json\r\n${extra}Content-Length: ${body.len()}\r\n\r\n$body")
+}
+
+/// A response with secrets in every place where one can hide.
+pub const LEAKY: str = "{\"id\":\"msg_2\",\"model\":\"claude-sample-1\",\"content\":[{\"type\":\"text\",\"text\":\"use ghp_responseSECRETaaaaaaaaaaaaaaaaaaaa1 now\\nsk-ant-api03-responseSECRETbbbbbbbbbbbb\"}],\"api_key\":\"plainresponseSECRETcccc\",\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}"
+
+priv fn play(u: Upstream, fd: std.os.Fd, h: Head, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let path = h.target.split("?")[0].clone()
+    match path {
+        "/v1/fast" => json_answer(fd, "200 OK", "", "{\"ok\":true}"),
+        "/v1/messages" => json_answer(fd, "200 OK", LIMITS, "{\"id\":\"msg_0\",\"model\":\"claude-sample-1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":100,\"output_tokens\":7}}"),
+        "/v1/messages/stream" => {
+            if !tell(fd, "$STREAM_HEAD$LIMITS\r\n${chunk(claude_start(25))}") { return false }
+            pause(150)
+            for word in ["Hel", "lo ", "wor", "ld"] { if !tell(fd, chunk(claude_delta(word))) { return false }; pause(60) }
+            tell(fd, "${chunk(claude_end(42))}${chunk(event("{\"type\":\"message_stop\"}"))}0\r\n\r\n")
+        },
+        "/v1/chat/completions" => {
+            let one = "data: {\"id\":\"c1\",\"model\":\"sample-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}],\"usage\":null}\n\n"
+            let two = "data: {\"id\":\"c1\",\"model\":\"sample-4\",\"choices\":[{\"delta\":{\"content\":\"yes\"}}],\"usage\":null}\n\n"
+            let end = "data: {\"id\":\"c1\",\"model\":\"sample-4\",\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\ndata: [DONE]\n\n"
+            if !tell(fd, "${STREAM_HEAD}x-ratelimit-limit-tokens: 1000\r\nx-ratelimit-remaining-tokens: 250\r\nx-ratelimit-reset-tokens: 6m0s\r\n\r\n${chunk(one)}") { return false }
+            pause(40)
+            // Events cut at bad places, and two in one chunk.
+            tell(fd, "${chunk(two[0..30].clone())}${chunk(two[30..].clone())}${chunk(end)}0\r\n\r\n")
+        },
+        "/v1/limited" => json_answer(fd, "429 Too Many Requests", "retry-after: 120\r\n", "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}"),
+        "/v1/broken" => json_answer(fd, "500 Internal Server Error", "", "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"no\"}}"),
+        "/v1/leaky" => json_answer(fd, "200 OK", "Set-Cookie: sid=cookieresponseSECRETdddd; Path=/\r\nx-api-key: headerresponseSECRETeeee\r\nx-note: Bearer headerresponseSECRETffff1234\r\n", LEAKY),
+        "/v1/leaky-stream" => tell(fd, "$STREAM_HEAD\r\n${chunk(claude_start(1))}${chunk(claude_delta("key ghp_streamSECRETaaaaaaaaaaaaaaaaaaaa1"))}${chunk(claude_end(2))}0\r\n\r\n"),
+        "/v1/split-secret" => tell(fd, "$STREAM_HEAD\r\n${chunk(claude_start(1))}${chunk(claude_delta("take sk-ant-ap"))}${chunk(claude_delta("i03-splitSEC"))}${chunk(claude_delta("RETgggggggggg ok"))}${chunk(claude_end(2))}0\r\n\r\n"),
+        "/v1/garbage" => {
+            let junk = std.bytes.Bytes.new()
+            junk.push_str("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\n\ndata: {{{{\n\n:comment\r\ndata\n\ndata: \"usage\n\nevent: x\ndata: {\"usage\":{\"input_tokens\":\"many\",\"output_tokens\":-5}}\n\ndata: {\"usage\":[1,2]}\n\ndata: ")
+            for b in [255u8, 254u8, 0u8, 128u8] { junk.push_byte(b) }
+            junk.push_str("\n\ndata: ")
+            for _ in 0..1_300_000 { junk.push_byte('x') }
+            junk.push_str("\n\n${claude_end(6)}")
+            let ok = tell(fd, "$STREAM_HEAD\r\n")
+            let head = std.bytes.Bytes.new()
+            head.push_hex(junk.len(), 1, .Lower)
+            head.push_str("\r\n")
+            ok && (try std.sys.Net.send(fd, head.view_of())).is_ok() && (try std.sys.Net.send(fd, junk.view_of())).is_ok() && tell(fd, "\r\n0\r\n\r\n")
+        },
+        "/v1/cut" => { let _ = tell(fd, "$STREAM_HEAD\r\n${chunk(claude_start(5))}400\r\ndata: {\"type\":\"con"); false },
+        "/v1/silent" => { let _ = tell(fd, ""); false },
+        "/v1/big" => {
+            let piece = std.bytes.Bytes.zeroed(1_048_576)
+            if !tell(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${64u64 * 1_048_576}\r\n\r\n") { return false }
+            for _ in 0..64 { if (try std.sys.Net.send(fd, piece.view_of())).is_err() { return false } }
+            true
+        },
+        "/v1/until-close" => { let _ = tell(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"usage\":{\"input_tokens\":2,\"output_tokens\":3}}"); false },
+        "/v1/then-close" => { let _ = json_answer(fd, "200 OK", "", "{\"n\":1}"); false },
+        "/v1/endless" => {
+            if !tell(fd, "$STREAM_HEAD\r\n${chunk(claude_start(1))}") { return false }
+            for _ in 0..600 { if !tell(fd, chunk(claude_delta("tick "))) { u.seen.with { mut s => s.hangups += 1 }; return false }; pause(20) }
+            false
+        },
+        "/v1/echo" => json_answer(fd, "200 OK", "", "{\"got\":${std.json.encode(body)}}"),
+        "/v1/empty" => tell(fd, "HTTP/1.1 204 No Content\r\n\r\n"),
+        "/v1/hints" => tell(fd, "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+        "/v1/head" => tell(fd, "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"),
+        _ => json_answer(fd, "404 Not Found", "", "{\"error\":{\"type\":\"not_found_error\",\"message\":\"no\"}}"),
+    }
+}
+
+priv fn Upstream.talk(u: Upstream, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let going = true
+    while going {
+        let size: u64 = 0
+        while size == 0 {
+            if head_end(rx.view_of(), 0) is .Some(n) { size = n; break }
+            if (std.sys.Net.recv_upto(fd, mut rx, 65_536) catch { std.sys.IoError { .. } => 0 }) == 0 { return }
+        }
+        let h = parse_request(rx.view_range(0, size)) catch { BadHead { .. } => return }
+        rx.consume(size)
+        let track = Body.new(request_framing(h) catch { BadHead { .. } => return })
+        let body = std.bytes.Bytes.new()
+        while !track.done {
+            let used = track.feed(rx.view_of(), mut body)
+            rx.consume(used)
+            if !track.done && (std.sys.Net.recv_upto(fd, mut rx, 65_536) catch { std.sys.IoError { .. } => 0 }) == 0 { return }
+        }
+        let text = text_of(body.view_of())
+        u.seen.with { mut s => s.heads.push(text_of(h.raw)); s.bodies.push(text.clone()) }
+        going = play(u, fd, h, text)
+    }
+}
+
+/// Serves until `end`. The caller forks this and joins it.
+pub fn Upstream.work(u: Upstream) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let door = std.sync.Channel.new<std.os.Fd>(0)
+    defer { std.sync.Channel.close_drain(move door) { move fd => std.sys.Net.close_quiet(move fd) } }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        while !u.stop.load(std.sync.Ordering.Acquire) {
+            match try std.sys.Net.accept(u.listener) {
+                .Ok(fd) => {
+                    tolerate(try std.sys.Net.set_nonblocking(fd, false))
+                    u.seen.with { mut s => s.connections += 1 }
+                    match door.try_send(move fd) {
+                        .Ok(_) => tasks.push(fork { match try door.recv() { .Ok(c) => u.talk(move c), .Err(_) => () } }),
+                        .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    }
+                },
+                .Err(_) => pause(1),
+            }
+        }
+        std.tasks.scope_token().cancel()
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}

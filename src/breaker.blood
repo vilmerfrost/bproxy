@@ -1,0 +1,187 @@
+namespace bproxy
+
+// The circuit breaker. An agent that is stuck repeats itself, and it does so in two ways:
+//
+// - It sends the same request again after a failure. The whole request is the fingerprint.
+// - It runs the same tool with the same input, gets the same result, and asks the model again. The history
+//   grows, so no two requests are equal. The fingerprint is the last tool call with its result, within
+//   one conversation.
+//
+// Each fingerprint may occur `max` times within the window. The next one is answered here.
+
+/// Fingerprints kept at the same time. The oldest go first.
+const MAX_PRINTS: u64 = 4096
+
+pub struct Breaker {
+    pub max: u64,
+    pub window_ns: u64,
+    pub trips: u64 = 0,
+    priv seen: std.OrderedMap<str, Vec<u64>>,
+}
+
+pub fn Breaker.new(max: u64, window_ns: u64) -> Breaker {
+    Breaker { max, window_ns, seen: std.OrderedMap.new<str, Vec<u64>>() }
+}
+
+/// How often `print` occurred within the window that ends now.
+pub fn Breaker.count(b: Breaker, print: str, now: u64) -> u64 {
+    let n: u64 = 0
+    if b.seen.get_view(print) is .Some(times) { for t in times { if t + b.window_ns > now { n += 1 } } }
+    n
+}
+
+/// Whether the next occurrence of `print` is one too many. `max == 0` turns the breaker off.
+pub fn Breaker.is_open(b: Breaker, print: str, now: u64) -> bool {
+    b.max > 0 && !print.is_empty() && b.count(print, now) >= b.max
+}
+
+pub fn Breaker.note(mut b: Breaker, print: str, now: u64) {
+    if b.max == 0 || print.is_empty() { return }
+    let times: Vec<u64> = []
+    if b.seen.remove(print) is .Some(old) { for t in old { if t + b.window_ns > now { times.push(t) } } }
+    // More than `max` entries would only make the breaker stay open longer.
+    if times.len() >= b.max { times = times.slice(times.len() - b.max + 1, times.len()) }
+    times.push(now)
+    b.seen.insert(print.clone(), move times)
+    if b.seen.len() > MAX_PRINTS {
+        let oldest: str = "${b.seen.key_view_at(0)}"
+        let _ = b.seen.remove(oldest)
+    }
+}
+
+pub fn Breaker.forget(mut b: Breaker, print: str) { let _ = b.seen.remove(print) }
+
+/// 128 bits over a few parts, with their borders. Fast, and good enough to tell requests apart; the log uses SHA-256.
+pub struct Print { priv a: std.hash.Xxh64, priv b: std.hash.Xxh64 }
+
+pub fn Print.new() -> Print { Print { a: std.hash.Xxh64.new(0x9e37), b: std.hash.Xxh64.new(0x79b9) } }
+
+pub fn Print.add(mut p: Print, d: [u8]) {
+    let size = std.bytes.Bytes.with_capacity(8)
+    size.push_u64_le(d.len())
+    p.a.update(size.view_of())
+    p.b.update(size.view_of())
+    p.a.update(d)
+    p.b.update(d)
+}
+
+pub fn Print.text(p: Print, kind: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_str(kind)
+    out.push_hex(p.a.finish(), 16, .Lower)
+    out.push_hex(p.b.finish(), 16, .Lower)
+    out.into_str_lossy()
+}
+
+/// What the proxy has to know about a request before it passes it on.
+pub struct Ask {
+    pub model: str = "",
+    /// The tool whose result the request brings, if it ends with one.
+    pub tool: str = "",
+    pub tool_print: str = "",
+}
+
+@derive(Copy, Eq)
+priv enum Part { Nothing, Outcome, Call }
+
+priv fn is_kind(c: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("type")? else { return false }
+    v.kind()? == .Str && std.bytes.eq(v.as_str_raw()?, name)
+}
+
+priv fn mix(mut p: Print, c: std.json.Cursor, key: str) fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) { p.add(v.raw()?) }
+}
+
+priv fn call_name(c: std.json.Cursor, mut ask: Ask) fails { std.json.Bad } {
+    if c.opt_field("name")? is .Some(v) && v.kind()? == .Str { ask.tool = v.as_str()? }
+}
+
+/// Adds the tool calls or tool results of one message to the fingerprint.
+priv fn mix_message(m: std.json.Cursor, mut p: Print, mut ask: Ask) -> Part fails { std.json.Bad } {
+    if m.kind()? != .Object { return .Nothing }
+    // OpenAI, responses: calls and results are items of their own.
+    if is_kind(m, "function_call_output")? { mix(mut p, m, "output")?; return .Outcome }
+    if is_kind(m, "function_call")? { call_name(m, mut ask)?; mix(mut p, m, "name")?; mix(mut p, m, "arguments")?; return .Call }
+    // OpenAI, chat.
+    if m.opt_str("role")? is .Some(role) && role == "tool" { mix(mut p, m, "content")?; return .Outcome }
+    let part: Part = .Nothing
+    if m.opt_field("tool_calls")? is .Some(list) && list.kind()? == .Array {
+        let calls = list
+        while calls.next_elem()? is .Some(call) {
+            let .Some(f) = call.opt_field("function")? else { continue }
+            call_name(f, mut ask)?
+            mix(mut p, f, "name")?
+            mix(mut p, f, "arguments")?
+            part = .Call
+        }
+        return part
+    }
+    // Anthropic keeps blocks in `content`, Gemini in `parts`.
+    for key in ["content", "parts"] {
+        let .Some(blocks) = m.opt_field(key)? else { continue }
+        if blocks.kind()? != .Array { continue }
+        while blocks.next_elem()? is .Some(block) {
+            if block.kind()? != .Object { continue }
+            if is_kind(block, "tool_result")? { mix(mut p, block, "content")?; mix(mut p, block, "is_error")?; part = .Outcome }
+            if is_kind(block, "tool_use")? { call_name(block, mut ask)?; mix(mut p, block, "name")?; mix(mut p, block, "input")?; part = .Call }
+            if block.opt_field("functionResponse")? is .Some(f) { mix(mut p, f, "response")?; part = .Outcome }
+            if block.opt_field("functionCall")? is .Some(f) { call_name(f, mut ask)?; mix(mut p, f, "name")?; mix(mut p, f, "args")?; part = .Call }
+        }
+    }
+    part
+}
+
+/// The opening message tells conversations apart, so that ten agents who all run `ls` are not one loop. Cache
+/// marks move from message to message and are left out.
+priv fn mix_opening(m: std.json.Cursor, mut p: Print) fails { std.json.Bad } {
+    if m.kind()? != .Object { return }
+    for key in ["content", "parts"] {
+        let .Some(c) = m.opt_field(key)? else { continue }
+        if c.kind()? != .Array { p.add(c.raw()?); continue }
+        while c.next_elem()? is .Some(block) { if block.kind()? == .Object { mix(mut p, block, "text")? } }
+    }
+}
+
+priv fn read_ask(body: [u8], mut ask: Ask) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    if root.kind()? != .Object { return }
+    if root.opt_field("model")? is .Some(m) && m.kind()? == .Str { ask.model = m.as_str()? }
+    let .Some(list) = member_place(body, ["messages", "input", "contents"])? else { return }
+    let turns = element_places(body, list.0)?
+    let p = Print.new()
+    let called = false
+    let answered = false
+    let i = turns.len()
+    // From the end: the results first, then the calls they belong to. A request that ends with anything else
+    // is a person or a program that moved on.
+    while i > 0 {
+        i -= 1
+        let before = p.clone()
+        match mix_message(std.json.Cursor.new(body[turns[i]..]), mut p, mut ask)? {
+            .Outcome if !called => { answered = true },
+            .Call if answered => { called = true },
+            .Nothing | .Outcome | .Call => { p = before; break },
+        }
+    }
+    if !called { ask.tool = ""; return }
+    mix_opening(std.json.Cursor.new(body[turns[0]..]), mut p)?
+    ask.tool_print = p.text("t:")
+}
+
+/// A body that is not JSON, or not of a known shape, has no model and no tool. That is no error.
+pub fn read_request(body: [u8]) -> Ask {
+    let ask = Ask {}
+    let at = std.json.skip_ws(body, 0)
+    if at >= body.len() || body[at] != '{' { return ask }
+    try { read_ask(body[at..], mut ask)? } catch { std.json.Bad { .. } => { ask.tool = ""; ask.tool_print = "" } }
+    ask
+}
+
+pub fn request_print(method: str, target: str, body: [u8]) -> str {
+    let p = Print.new()
+    p.add(method)
+    p.add(target)
+    p.add(body)
+    p.text("r:")
+}

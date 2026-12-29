@@ -1,0 +1,75 @@
+namespace bproxy
+
+// An `https` upstream whose certificate no system trusts. It counts what a careless client would tell it.
+
+pub struct Impostor { pub port: u16, pub heard: Atomic<u64>, pub visits: Atomic<u64>, pub stop: Atomic<bool>, priv listener: std.os.Fd }
+
+pub fn Impostor.open() -> Impostor needs { std.sys.Net } fails { Flaw } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let port = std.sys.Net.local_port(fd)?
+        Impostor { port, heard: Atomic.new(0u64), visits: Atomic.new(0u64), stop: Atomic.new(false), listener: move fd }
+    } catch { e => fail flaw_io("cannot open the impostor", e) }
+}
+
+pub fn Impostor.close(move i: Impostor) needs { std.sys.Net } {
+    let Impostor { port: _, heard: _, visits: _, stop: _, listener } = move i
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// A certificate for this address, signed by an authority nobody has heard of.
+priv fn forge(now: std.time.Timestamp) -> tls.TlsServer fails { Flaw } {
+    let ca_key: [u8; 32] = [7u8; 32]
+    let leaf_key: [u8; 32] = [9u8; 32]
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000 }, not_after: std.time.Timestamp { ns: now.ns + 3_600_000_000_000 } }
+    let made = try {
+        let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "nobody", key: ca_key, serial: [1u8; 16], validity })?
+        let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca, ca_key, leaf_key, [2u8; 16])?
+        let chain = std.bytes.Bytes.new()
+        chain.push_bytes(tls.cert_pem(leaf))
+        chain.push_bytes(tls.cert_pem(ca))
+        (chain.into_vec(), tls.p256_pkcs8_pem(leaf_key)?)
+    } catch { _ => fail Flaw { why: "cannot make the certificate of the impostor" } }
+    try {
+        let identity = tls.ServerIdentity.from_pem(made.0, made.1, [])?
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+    } catch { e => fail Flaw { why: "cannot use the certificate of the impostor: $e" } }
+}
+
+/// Shakes hands with one visitor and counts the bytes that arrive in the clear.
+priv fn Impostor.greet(i: Impostor, server: tls.TlsServer, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let _ = i.visits.fetch_add(1, std.sync.Ordering.AcqRel)
+    let seed: [u8; 32] = [3u8; 32]
+    let hs = tls.io.Handshake.server(server, move fd, seed, std.sys.Clock.now() / NS_PER_MS, 3000)
+    loop {
+        match try tls.io.Handshake.drive(move hs, std.sys.Clock.now() / NS_PER_MS) {
+            .Ok(.Waiting { hs: next }) => { hs = move next; std.time.sleep(std.time.millis(1)) },
+            .Err(_) => return,
+            .Ok(.Open { stream }) => {
+                let plain = std.bytes.Bytes.new()
+                let s = move stream
+                for _ in 0..300 {
+                    let (next, flow) = tls.io.Stream.read(move s, mut plain)
+                    s = move next
+                    match flow { .Blocked | .Moved { .. } => std.time.sleep(std.time.millis(1)), .Ended | .Failed { .. } => break }
+                }
+                let _ = i.heard.fetch_add(plain.len(), std.sync.Ordering.AcqRel)
+                tls.io.Stream.close(move s)
+                return
+            },
+        }
+    }
+}
+
+pub fn Impostor.work(i: Impostor) needs { std.sys.Net, std.sys.Clock } fails { Flaw } {
+    let server = forge(std.sys.Clock.wall())?
+    defer tls.TlsServer.close(move server)
+    while !i.stop.load(std.sync.Ordering.Acquire) {
+        match try std.sys.Net.accept(i.listener) {
+            .Ok(fd) => { tolerate(try std.sys.Net.set_nonblocking(fd, true)); i.greet(server, move fd) },
+            .Err(_) => std.time.sleep(std.time.millis(1)),
+        }
+    }
+}

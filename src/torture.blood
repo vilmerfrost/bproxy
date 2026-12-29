@@ -1,0 +1,133 @@
+namespace bproxy
+
+// `bproxy torture-check`: the program against real sockets and real processes on this machine. A check that
+// cannot run here fails; it never counts as passed.
+
+@derive(std.Json)
+pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub detail: str, pub elapsed_ms: f64 }
+
+@derive(std.Json)
+pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
+
+const NAMES: [str; 24] = [
+    "HTTP passes through byte for byte",
+    "event streams arrive live",
+    "added latency",
+    "secrets never reach the disk",
+    "rate limits become a quota snapshot",
+    "damaged streams",
+    "the breaker stops loops, and only loops",
+    "HTTP replay",
+    "size and connection limits, smuggling",
+    "a client that hangs up",
+    "clean shutdown",
+    "many clients at once",
+    "a false certificate",
+    "wrong usage, dead upstream, kill switch",
+    "stats, inspect and doctor",
+    "MCP passes through byte for byte",
+    "MCP in both directions",
+    "the MCP breaker",
+    "MCP replay",
+    "MCP latency",
+    "MCP secrets",
+    "no process outlives an MCP session",
+    "MCP kill switch",
+    "a poller for each kind of input",
+]
+
+/// The checks that need the scripted upstream.
+priv fn http_check(l: Lab, u: Upstream, number: u64) -> str
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    match number {
+        1 => check_bytes(l, u)?,
+        2 => check_stream(l, u)?,
+        3 => check_speed(l, u)?,
+        4 => check_secrets(l, u)?,
+        5 => check_quota(l, u)?,
+        6 => check_damage(l, u)?,
+        7 => check_breaker(l, u)?,
+        8 => check_replay(l, u)?,
+        9 => check_limits(l, u)?,
+        10 => check_hangup(l, u)?,
+        11 => check_shutdown(l, u)?,
+        12 => check_crowd(l, u)?,
+        15 => check_reports(l, u)?,
+        _ => fail Flaw { why: "there is no check $number" },
+    }
+}
+
+priv fn with_upstream(l: Lab, number: u64) -> str
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    let u = Upstream.open()?
+    defer Upstream.close(move u)
+    let result: Result<str, Flaw> = .Err(Flaw { why: "not run" })
+    scope {
+        let work = fork { u.work() }
+        result = try { http_check(l, u, number)? }
+        u.end()
+        std.tasks.Task.join_ok(move work)
+    }
+    result?
+}
+
+priv fn run_check(l: Lab, number: u64) -> str
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    match number {
+        13 => check_impostor(l)?,
+        14 => check_refusals(l)?,
+        16 => check_mcp_bytes(l)?,
+        17 => check_mcp_session(l)?,
+        18 => check_mcp_breaker(l)?,
+        19 => check_mcp_replay(l)?,
+        20 => check_mcp_speed(l)?,
+        21 => check_mcp_secrets(l)?,
+        22 => check_mcp_leaks(l)?,
+        23 => check_mcp_off(l)?,
+        24 => check_mcp_inputs(l)?,
+        _ => with_upstream(l, number)?,
+    }
+}
+
+/// One check in a folder of its own.
+priv fn run_row(number: u64) -> CheckRow
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let start = std.perf.now_ns()
+    let program = std.sys.Process.self_path()?
+    let tmp = std.r#test.TempDir.with_prefix("bproxy-torture")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = std.sys.Fs.resolve(tmp.path())?
+    let result = try { run_check(Lab { program, root }, number)? }
+    let (passed, detail) = match move result { .Ok(text) => (true, text), .Err(flaw) => (false, flaw.why) }
+    CheckRow { number, name: NAMES[number - 1].clone(), passed, detail, elapsed_ms: ms_of(std.perf.now_ns() - start) }
+}
+
+/// Runs all checks, or the one that `--only` names.
+pub fn torture_check(raw: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Trouble }
+{
+    let a = Args.parse(raw, ["--only"], ["--all", "--json"])?
+    a.no_places()?
+    let only = a.number("--only", 0, 1, NAMES.len())?
+    let json = a.has("--json")
+    // A child that ends early must not take this process along.
+    std.sys.Process.ignore_sigpipe()
+    let rows: Vec<CheckRow> = []
+    let good: u64 = 0
+    try {
+        for number in 1..NAMES.len() + 1 {
+            if only != 0 && only != number { continue }
+            let row = run_row(number)?
+            if row.passed { good += 1 }
+            if !json { std.sys.Stdio.write_out("${if row.passed { "PASS" } else { "FAIL" }} $number. ${row.name}: ${row.detail}\n")? }
+            rows.push(row)
+        }
+        let r = TortureReport { ok: good == rows.len(), passed: good, total: rows.len(), checks: rows }
+        std.sys.Stdio.write_out(if json { "${std.json.encode(r)}\n" } else { "torture-check: ${r.passed}/${r.total} PASS\n" })?
+        if r.ok { 0 } else { 1 }
+    } catch { e => fail io_trouble("the torture suite broke off", e) }
+}

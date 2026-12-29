@@ -1,0 +1,272 @@
+namespace bproxy
+
+// HTTP/1.1 on the wire: heads, URLs and body framing. Pure code without services, so every rule can be
+// tested byte by byte. The parser is strict where a loose one would let two parties disagree about
+// where a message ends.
+
+pub const MAX_HEAD: u64 = 65_536
+
+@derive(Copy)
+pub struct Place { pub n0: u64, pub n1: u64, pub v0: u64, pub v1: u64 }
+
+/// One request or response head. Names and values are places in `raw`.
+pub struct Head {
+    pub raw: Vec<u8>,
+    pub method: str = "",
+    pub target: str = "",
+    pub status: u64 = 0,
+    pub reason: str = "",
+    /// The peer spoke HTTP/1.0: no chunked bodies, no connection reuse.
+    pub old: bool = false,
+    pub places: Vec<Place> = [],
+}
+
+@derive(Show)
+pub struct BadHead { pub why: str }
+
+priv fn bad(why: str) -> BadHead { BadHead { why: why.clone() } }
+
+pub fn Head.name(h: Head, i: u64) -> [u8] { h.raw[h.places[i].n0..h.places[i].n1] }
+pub fn Head.value(h: Head, i: u64) -> [u8] { h.raw[h.places[i].v0..h.places[i].v1] }
+
+/// The first header called `name`, in any case.
+pub fn Head.get(h: Head, name: str) -> Option<str> {
+    for i in 0..h.places.len() { if same_word(h.name(i), name) { return .Some(text_of(h.value(i))) } }
+    .None
+}
+
+/// Whether a comma-separated header such as `Connection` lists `word`.
+pub fn Head.lists(h: Head, name: str, word: str) -> bool {
+    for i in 0..h.places.len() {
+        if !same_word(h.name(i), name) { continue }
+        for part in lower(h.value(i)).split(",") { if part.trim() == word { return true } }
+    }
+    false
+}
+
+/// Where the head that starts at 0 ends, blank line included. The first `from` bytes were looked at before.
+pub fn head_end(d: [u8], from: u64) -> Option<u64> {
+    let at = std.bytes.find(d, less(from, 3), d.len(), "\r\n\r\n")
+    if at < d.len() { .Some(at + 4) } else { .None }
+}
+
+priv fn is_token(b: u8) -> bool {
+    let extra: [u8] = "!#$$%&'*+-.^_`|~"
+    std.text.is_ascii_alnum(b) || std.bytes.find_byte(extra, 0, extra.len(), b) < extra.len()
+}
+
+priv fn header_lines(d: [u8], from: u64, mut h: Head) fails { BadHead } {
+    let at = from
+    while at < d.len() {
+        let end = std.bytes.find(d, at, d.len(), "\r\n")
+        if end == at || end == d.len() { break }
+        let colon = std.bytes.find_byte(d, at, end, ':')
+        if colon == end || colon == at { fail bad("a header line without a name") }
+        for i in at..colon { if !is_token(d[i]) { fail bad("a header name with a character that is not allowed") } }
+        let v0 = colon + 1
+        let v1 = end
+        while v0 < v1 && (d[v0] == ' ' || d[v0] == '\t') { v0 += 1 }
+        while v1 > v0 && (d[v1 - 1] == ' ' || d[v1 - 1] == '\t') { v1 -= 1 }
+        for i in v0..v1 { if d[i] < 32 && d[i] != '\t' { fail bad("a control character in a header") } }
+        h.places.push(Place { n0: at, n1: colon, v0, v1 })
+        at = end + 2
+    }
+}
+
+/// `d` is one whole head, as `head_end` found it.
+pub fn parse_request(d: [u8]) -> Head fails { BadHead } {
+    let end = std.bytes.find(d, 0, d.len(), "\r\n")
+    let a = std.bytes.find_byte(d, 0, end, ' ')
+    if a == 0 || a == end { fail bad("not an HTTP request line") }
+    let b = std.bytes.find_byte(d, a + 1, end, ' ')
+    if b == end || b == a + 1 { fail bad("not an HTTP request line") }
+    let version = d[b + 1..end]
+    let old = std.bytes.eq(version, "HTTP/1.0")
+    if !old && !std.bytes.eq(version, "HTTP/1.1") { fail bad("only HTTP/1.0 and HTTP/1.1 are spoken here") }
+    for i in 0..a { if !is_token(d[i]) { fail bad("a method with a character that is not allowed") } }
+    for i in a + 1..b { if d[i] < 33 || d[i] > 126 { fail bad("a request target with a character that is not allowed") } }
+    if d[a + 1] != '/' { fail bad("the request target has to start with /") }
+    let h = Head { raw: d.to_vec(), method: text_of(d[0..a]), target: text_of(d[a + 1..b]), old }
+    header_lines(d, end + 2, mut h)?
+    h
+}
+
+pub fn parse_response(d: [u8]) -> Head fails { BadHead } {
+    let end = std.bytes.find(d, 0, d.len(), "\r\n")
+    if end < 12 || !std.bytes.starts_with(d, "HTTP/1.") || d[8] != ' ' { fail bad("not an HTTP/1.1 status line") }
+    let .Some(status) = number_in(d[9..12]) else { fail bad("not an HTTP status") }
+    if status < 100 || (end > 12 && d[12] != ' ') { fail bad("not an HTTP status") }
+    let reason = if end > 13 { text_of(d[13..end]) } else { "" }
+    let h = Head { raw: d.to_vec(), status, reason, old: d[7] == '0' }
+    header_lines(d, end + 2, mut h)?
+    h
+}
+
+/// Headers that belong to one connection and are never passed on.
+pub fn is_hop(name: [u8]) -> bool {
+    for hop in ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+        "transfer-encoding", "upgrade"] { if same_word(name, hop) { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Framing { Empty, Length { n: u64 }, Chunked, UntilClose }
+
+/// The one length all `Content-Length` headers agree on.
+priv fn declared_length(h: Head) -> Option<u64> fails { BadHead } {
+    let found: Option<u64> = .None
+    for i in 0..h.places.len() {
+        if !same_word(h.name(i), "content-length") { continue }
+        let .Some(n) = number_in(h.value(i)) else { fail bad("a Content-Length that is no number") }
+        if found is .Some(before) && before != n { fail bad("two different Content-Length headers") }
+        found = .Some(n)
+    }
+    found
+}
+
+priv fn is_chunked(h: Head) -> bool fails { BadHead } {
+    let found = false
+    for i in 0..h.places.len() {
+        if !same_word(h.name(i), "transfer-encoding") { continue }
+        if found || !same_word(h.value(i), "chunked") { fail bad("a Transfer-Encoding other than chunked") }
+        found = true
+    }
+    found
+}
+
+pub fn request_framing(h: Head) -> Framing fails { BadHead } {
+    let n = declared_length(h)?
+    if is_chunked(h)? {
+        if n.is_some() || h.old { fail bad("Transfer-Encoding together with Content-Length or HTTP/1.0") }
+        return .Chunked
+    }
+    match n { .Some(0) | .None => .Empty, .Some(len) => .Length { n: len } }
+}
+
+pub fn response_framing(h: Head, method: str) -> Framing fails { BadHead } {
+    if method == "HEAD" || h.status == 204 || h.status == 304 { return .Empty }
+    if is_chunked(h)? { return .Chunked }
+    match declared_length(h)? { .Some(0) => .Empty, .Some(n) => .Length { n }, .None => .UntilClose }
+}
+
+@derive(Copy, Eq)
+priv enum ChunkStep { Size, Data, DataEnd, Trailer }
+
+/// Follows a body to its end while its bytes pass by, and takes the chunk framing off for whoever reads along.
+pub struct Body {
+    pub framing: Framing,
+    priv left: u64 = 0,
+    priv step: ChunkStep = .Size,
+    priv line: std.bytes.Bytes,
+    pub done: bool = false,
+    pub broken: bool = false,
+}
+
+pub fn Body.new(framing: Framing) -> Body {
+    let left: u64 = match framing { .Length { n } => n, .Empty | .Chunked | .UntilClose => 0 }
+    Body { framing, left, line: std.bytes.Bytes.new(), done: framing == .Empty }
+}
+
+/// Eats bytes of `d` up to the end of the body and appends the content to `out`. Answers how many bytes
+/// belong to this body; what is left over starts the next message.
+pub fn Body.feed(mut b: Body, d: [u8], mut out: std.bytes.Bytes) -> u64 {
+    if b.done || b.broken { return 0 }
+    match b.framing {
+        .Empty => 0,
+        .UntilClose => { out.push_bytes(d); d.len() },
+        .Length { .. } => {
+            let n = std.num.min(d.len(), b.left)
+            out.push_bytes(d[0..n])
+            b.left -= n
+            b.done = b.left == 0
+            n
+        },
+        .Chunked => b.feed_chunks(d, mut out),
+    }
+}
+
+priv fn Body.feed_chunks(mut b: Body, d: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let at: u64 = 0
+    while at < d.len() && !b.done && !b.broken {
+        if b.step == .Data {
+            let n = std.num.min(d.len() - at, b.left)
+            out.push_bytes(d[at..at + n])
+            at += n
+            b.left -= n
+            if b.left == 0 { b.step = .DataEnd }
+            continue
+        }
+        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
+        b.line.push_bytes(d[at..nl])
+        if b.line.len() > 8192 { b.broken = true; break }
+        if nl == d.len() { at = nl; break }
+        at = nl + 1
+        b.end_line()
+    }
+    at
+}
+
+priv fn Body.end_line(mut b: Body) {
+    let n = b.line.len()
+    if n == 0 || b.line.byte(n - 1) != '\r' { b.broken = true; return }
+    let empty = n == 1
+    match b.step {
+        .DataEnd => { if empty { b.step = .Size } else { b.broken = true } },
+        .Trailer => { if empty { b.done = true } },
+        .Size | .Data => {
+            match chunk_size(b.line.view_range(0, n - 1)) {
+                .None => { b.broken = true },
+                .Some(0) => { b.step = .Trailer },
+                .Some(size) => { b.left = size; b.step = .Data },
+            }
+        },
+    }
+    b.line.clear()
+}
+
+priv fn chunk_size(line: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = std.text.ascii_lower(line[i])
+        let digit: u8 = if std.text.is_ascii_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { break }
+        if i >= 15 { return .None }
+        n = n * 16 + digit.to_u64()
+        i += 1
+    }
+    if i == 0 || (i < line.len() && line[i] != ';' && line[i] != ' ') { return .None }
+    .Some(n)
+}
+
+/// Where requests go: `https://api.example.com/base`.
+pub struct Origin { pub secure: bool, pub host: str, pub port: u16, pub base: str }
+
+pub fn parse_origin(url: str) -> Origin fails { Trouble } {
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { fail usage_error("the upstream has to start with http:// or https://") }
+    for i in 0..url.len() {
+        if url.byte(i) < 33 || url.byte(i) > 126 { fail usage_error("the upstream URL holds a character that is not allowed") }
+    }
+    let rest = url[(if secure { 8u64 } else { 7u64 })..].clone()
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let authority = rest[0..slash].clone()
+    let base = rest[slash..].clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if authority.contains("@") { fail usage_error("the upstream URL must not hold a user or a password") }
+    if rest.contains("?") || rest.contains("#") { fail usage_error("the upstream URL must not hold a query or a fragment") }
+    let from: u64 = if authority.starts_with("[") { std.bytes.find_byte(authority, 0, authority.len(), ']') } else { 0 }
+    let colon = std.bytes.find_byte(authority, from, authority.len(), ':')
+    let port: u64 = if colon == authority.len() { if secure { 443 } else { 80 } } else { number_in(authority[colon + 1..]) ?? 0 }
+    if port == 0 || port > 65535 { fail usage_error("the upstream port is not a port") }
+    let host = authority[0..colon].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.is_empty() { fail usage_error("the upstream URL has no host") }
+    Origin { secure, host, port: port.to_u16(), base }
+}
+
+/// What goes into the `Host` header.
+pub fn Origin.authority(o: Origin) -> str {
+    let host = if o.host.contains(":") { "[${o.host}]" } else { o.host.clone() }
+    let usual: u16 = if o.secure { 443 } else { 80 }
+    if o.port == usual { host } else { "$host:${o.port}" }
+}

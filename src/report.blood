@@ -1,0 +1,183 @@
+namespace bproxy
+
+// `bproxy stats` and `bproxy inspect`: what a log says, short enough for an agent to read.
+
+@derive(std.Json)
+pub struct Spot { pub name: str, pub calls: u64, pub errors: u64, pub p50_ms: f64, pub p95_ms: f64 }
+
+@derive(std.Json)
+pub struct Stats {
+    pub calls: u64 = 0,
+    pub http_calls: u64 = 0,
+    pub mcp_calls: u64 = 0,
+    /// Messages that nobody answers, such as notifications.
+    pub messages: u64 = 0,
+    pub errors: u64 = 0,
+    pub p50_ms: f64 = 0.0,
+    pub p95_ms: f64 = 0.0,
+    pub ttft_p50_ms: Option<f64> = .None,
+    pub ttft_p95_ms: Option<f64> = .None,
+    pub overhead_p50_us: f64 = 0.0,
+    pub overhead_p95_us: f64 = 0.0,
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub burn_tokens_per_min: f64 = 0.0,
+    pub loop_trips: u64 = 0,
+    pub status_429: u64 = 0,
+    pub replayed: u64 = 0,
+    pub redacted: u64 = 0,
+    pub req_bytes: u64 = 0,
+    pub res_bytes: u64 = 0,
+    pub first_ts: str = "",
+    pub last_ts: str = "",
+    /// Lines that are no records, such as one that a crash cut off.
+    pub bad_lines: u64 = 0,
+    pub slowest: Vec<Spot> = [],
+}
+
+priv struct Tally { times: Vec<f64>, errors: u64 }
+
+/// Collects records and sums them up once they are all there.
+pub struct Counter {
+    pub stats: Stats = Stats {},
+    priv times: Vec<f64> = [],
+    priv first_tokens: Vec<f64> = [],
+    priv overheads: Vec<f64> = [],
+    priv spots: std.OrderedMap<str, Tally>,
+    priv from_ms: i64 = 0,
+    priv to_ms: i64 = 0,
+}
+
+pub fn Counter.new() -> Counter { Counter { spots: std.OrderedMap.new<str, Tally>() } }
+
+/// `POST /v1/messages` or `tools/call read_file`. A query would make every call its own endpoint.
+pub fn spot_name(r: Record) -> str {
+    let end = std.bytes.find_byte(r.target, 0, r.target.len(), '?')
+    if r.target.is_empty() { r.method.clone() } else { "${r.method} ${r.target[0..end]}" }
+}
+
+pub fn Counter.add(mut c: Counter, r: Record) {
+    if r.kind == "mcp" && r.from != "exchange" { c.stats.messages += 1; return }
+    c.stats.calls += 1
+    if r.kind == "mcp" { c.stats.mcp_calls += 1 } else { c.stats.http_calls += 1 }
+    if !r.ok { c.stats.errors += 1 }
+    if r.loop_tripped { c.stats.loop_trips += 1 }
+    // Our own answers say nothing about the provider.
+    if r.status == 429 && !r.loop_tripped { c.stats.status_429 += 1 }
+    if r.replayed { c.stats.replayed += 1 }
+    if r.redacted { c.stats.redacted += 1 }
+    c.stats.req_bytes += r.req_bytes
+    c.stats.res_bytes += r.res_bytes
+    if c.from_ms == 0 || r.ts_ms < c.from_ms { c.from_ms = r.ts_ms; c.stats.first_ts = r.ts.clone() }
+    if r.ts_ms >= c.to_ms { c.to_ms = r.ts_ms; c.stats.last_ts = r.ts.clone() }
+    if r.loop_tripped { return }
+    if !r.replayed {
+        c.stats.input_tokens += r.input_tokens
+        c.stats.output_tokens += r.output_tokens
+        c.stats.cached_tokens += r.cached_tokens
+        c.stats.total_tokens += r.total_tokens
+    }
+    c.times.push(r.elapsed_ms)
+    c.overheads.push(r.overhead_us.to_f64())
+    if r.ttft_ms is .Some(ms) { c.first_tokens.push(ms) }
+    let name = spot_name(r)
+    let t = c.spots.remove(name) ?? Tally { times: [], errors: 0 }
+    t.times.push(r.elapsed_ms)
+    if !r.ok { t.errors += 1 }
+    c.spots.insert(name, move t)
+}
+
+pub fn Counter.sum(move c: Counter, bad_lines: u64) -> Stats {
+    let Counter { stats, times, first_tokens, overheads, spots, from_ms, to_ms } = move c
+    sort_numbers(mut times)
+    sort_numbers(mut first_tokens)
+    sort_numbers(mut overheads)
+    stats.bad_lines = bad_lines
+    stats.p50_ms = percentile(times, 50)
+    stats.p95_ms = percentile(times, 95)
+    stats.overhead_p50_us = percentile(overheads, 50)
+    stats.overhead_p95_us = percentile(overheads, 95)
+    if !first_tokens.is_empty() {
+        stats.ttft_p50_ms = .Some(percentile(first_tokens, 50))
+        stats.ttft_p95_ms = .Some(percentile(first_tokens, 95))
+    }
+    // Less than a minute counts as one, or a single call would look like a flood.
+    let minutes = std.num.max((to_ms - from_ms).to_f64() / 60_000.0, 1.0)
+    stats.burn_tokens_per_min = round2(stats.total_tokens.to_f64() / minutes)
+    let all: Vec<Spot> = []
+    spots.for_each { name, tally =>
+        let sorted = tally.times.clone()
+        sort_numbers(mut sorted)
+        all.push(Spot { name: name.clone(), calls: sorted.len(), errors: tally.errors, p50_ms: percentile(sorted, 50), p95_ms: percentile(sorted, 95) })
+    }
+    all.sort_by { (a: Spot, b: Spot) -> std.Ordering => if a.p95_ms > b.p95_ms { .Less } else if a.p95_ms < b.p95_ms { .Greater } else { a.name.cmp(b.name) } }
+    stats.slowest = all.slice(0, std.num.min(all.len(), 5))
+    stats
+}
+
+pub fn stats_text(s: Stats) -> str {
+    let out = "calls ${s.calls} (http ${s.http_calls}, mcp ${s.mcp_calls}), errors ${s.errors}, loops broken ${s.loop_trips}, 429s ${s.status_429}\n"
+    out.push("latency p50 ${s.p50_ms} ms, p95 ${s.p95_ms} ms; added by bproxy p50 ${s.overhead_p50_us} us, p95 ${s.overhead_p95_us} us\n")
+    if s.ttft_p50_ms is .Some(a) && s.ttft_p95_ms is .Some(b) { out.push("first token p50 $a ms, p95 $b ms\n") }
+    out.push("tokens ${s.total_tokens} (in ${s.input_tokens}, out ${s.output_tokens}, cached ${s.cached_tokens}), burn ${s.burn_tokens_per_min} per minute\n")
+    if s.replayed > 0 { out.push("replayed ${s.replayed}\n") }
+    if s.bad_lines > 0 { out.push("lines that are no records ${s.bad_lines}\n") }
+    for spot in s.slowest { out.push("  ${spot.p95_ms} ms p95  ${spot.calls} calls  ${spot.errors} errors  ${spot.name}\n") }
+    out
+}
+
+/// A record without its bodies.
+@derive(std.Json)
+pub struct Line {
+    pub n: u64, pub ts: str, pub kind: str, pub call: str, pub status: u64, pub ok: bool, pub error: str, pub model: str, pub tool: str,
+    pub elapsed_ms: f64, pub ttft_ms: Option<f64>, pub total_tokens: u64, pub req_bytes: u64, pub res_bytes: u64, pub loop_tripped: bool,
+    pub replayed: bool, pub redacted: bool,
+}
+
+pub fn line_of(n: u64, r: Record) -> Line {
+    Line {
+        n, ts: r.ts.clone(), kind: r.kind.clone(), call: clip(spot_name(r), 160), status: r.status, ok: r.ok, error: clip(r.error, 200), model: r.model.clone(),
+        tool: r.tool.clone(), elapsed_ms: r.elapsed_ms, ttft_ms: r.ttft_ms, total_tokens: r.total_tokens, req_bytes: r.req_bytes, res_bytes: r.res_bytes,
+        loop_tripped: r.loop_tripped, replayed: r.replayed, redacted: r.redacted,
+    }
+}
+
+/// One line of text. Control characters of a hostile answer never reach the terminal.
+pub fn line_text(l: Line) -> str {
+    let out = "#${l.n} ${l.ts} ${l.call}"
+    if l.status > 0 { out.push(" ${l.status}") }
+    out.push(if l.ok { " ok" } else { " ERROR" })
+    out.push(" ${l.elapsed_ms} ms")
+    if l.ttft_ms is .Some(ms) { out.push(" ttft $ms") }
+    if l.total_tokens > 0 { out.push(" ${l.total_tokens} tok") }
+    if !l.model.is_empty() { out.push(" ${l.model}") }
+    if l.loop_tripped { out.push(" LOOP") }
+    if l.replayed { out.push(" replayed") }
+    if l.redacted { out.push(" redacted") }
+    if !l.error.is_empty() { out.push(" | ${l.error}") }
+    let clean = std.bytes.Bytes.with_capacity(out.len())
+    for i in 0..out.len() { let b = out.byte(i); clean.push_byte(if b < 32 || b == 127 { ' ' } else { b }) }
+    clean.into_str_lossy()
+}
+
+pub fn stats_of(path: str) -> Stats needs { std.sys.Fs } fails { Trouble } {
+    let c = Counter.new()
+    let bad = read_log(path) { r => c.add(r) }?
+    c.sum(bad)
+}
+
+/// The last `limit` records, oldest first.
+pub fn inspect(path: str, limit: u64, errors_only: bool) -> Vec<Line> needs { std.sys.Fs } fails { Trouble } {
+    let lines: Vec<Line> = []
+    let n: u64 = 0
+    let _ = read_log(path) { r =>
+        n += 1
+        if !errors_only || !r.ok && (r.kind == "http" || r.from == "exchange") {
+            lines.push(line_of(n, r))
+            if lines.len() >= limit * 2 { lines = lines.slice(lines.len() - limit, lines.len()) }
+        }
+    }?
+    if lines.len() > limit { lines.slice(lines.len() - limit, lines.len()) } else { lines }
+}

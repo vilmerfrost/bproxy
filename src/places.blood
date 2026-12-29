@@ -1,0 +1,37 @@
+namespace bproxy
+
+// Where things stand in a JSON text. A `Cursor` knows its place within its own slice only.
+
+/// From where to where the value of a top-level member goes. The first member with one of these names counts.
+pub fn member_place(json: [u8], names: Vec<str>) -> Option<(u64, u64)> fails { std.json.Bad } {
+    let at = std.json.skip_ws(json, 0)
+    if at >= json.len() || json[at] != '{' { return .None }
+    at = std.json.skip_ws(json, at + 1)
+    while at < json.len() && json[at] == '"' {
+        let key = at + 1
+        std.json.skip_value(json, mut at)?
+        let name = json[key..at - 1]
+        // Past the colon.
+        at = std.json.skip_ws(json, std.json.skip_ws(json, at) + 1)
+        let from = at
+        std.json.skip_value(json, mut at)?
+        for n in names { if std.json.key_eq(name, n) { return .Some((from, at)) } }
+        at = std.json.skip_ws(json, at)
+        if at < json.len() && json[at] == ',' { at = std.json.skip_ws(json, at + 1) }
+    }
+    .None
+}
+
+/// Where each element of the array at `from` begins. Empty if there is no array.
+pub fn element_places(json: [u8], from: u64) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    if from >= json.len() || json[from] != '[' { return out }
+    let at = std.json.skip_ws(json, from + 1)
+    while at < json.len() && json[at] != ']' {
+        out.push(at)
+        std.json.skip_value(json, mut at)?
+        at = std.json.skip_ws(json, at)
+        if at < json.len() && json[at] == ',' { at = std.json.skip_ws(json, at + 1) }
+    }
+    out
+}

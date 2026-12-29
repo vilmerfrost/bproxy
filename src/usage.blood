@@ -1,0 +1,186 @@
+namespace bproxy
+
+// Reads along with a response: when the first token came, how many tokens it cost, which error it holds.
+// It never changes a byte and never fails. An event it does not understand is an event it skips.
+
+/// A line of an event stream longer than this is skipped by the reader. It still reaches the client.
+pub const MAX_EVENT: u64 = 1_048_576
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Tokens {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cached: u64 = 0,
+    pub cache_write: u64 = 0,
+    /// Anthropic counts cached tokens beside `input`, the others inside it.
+    pub beside: bool = false,
+}
+
+pub fn Tokens.total(t: Tokens) -> u64 {
+    t.input + t.output + (if t.beside { t.cached + t.cache_write } else { 0 })
+}
+
+priv fn most(mut at: u64, c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return false }
+    if v.kind()? != .Number { return false }
+    let n = try { v.as_u64()? } catch { std.json.Bad { .. } => return false }
+    if n > at { at = n }
+    true
+}
+
+/// `usage` objects of Anthropic, OpenAI (chat and responses) and Gemini. Streams send running totals, so
+/// the largest number wins.
+pub fn Tokens.read(mut t: Tokens, usage: std.json.Cursor) fails { std.json.Bad } {
+    if usage.kind()? != .Object { return }
+    for key in ["input_tokens", "prompt_tokens", "promptTokenCount"] { let _ = most(mut t.input, usage, key)? }
+    for key in ["output_tokens", "completion_tokens", "candidatesTokenCount"] { let _ = most(mut t.output, usage, key)? }
+    if most(mut t.cached, usage, "cache_read_input_tokens")? { t.beside = true }
+    if most(mut t.cache_write, usage, "cache_creation_input_tokens")? { t.beside = true }
+    let _ = most(mut t.cached, usage, "cachedContentTokenCount")?
+    for key in ["prompt_tokens_details", "input_tokens_details"] {
+        if usage.opt_field(key)? is .Some(details) && details.kind()? == .Object { let _ = most(mut t.cached, details, "cached_tokens")? }
+    }
+}
+
+pub struct Reader {
+    pub events: bool,
+    pub tokens: Tokens = Tokens {},
+    pub model: str = "",
+    pub error: str = "",
+    /// The answer asks for a tool.
+    pub tool: bool = false,
+    pub first_token_ns: u64 = 0,
+    /// The body so far, up to `cap`.
+    pub kept: std.bytes.Bytes,
+    pub cap: u64,
+    pub over: bool = false,
+    pub bytes: u64 = 0,
+    priv line: std.bytes.Bytes,
+    priv skipping: bool = false,
+}
+
+pub fn Reader.new(events: bool, cap: u64) -> Reader {
+    Reader { events, cap, kept: std.bytes.Bytes.new(), line: std.bytes.Bytes.new() }
+}
+
+/// Takes the next piece of the content, which arrived at `now_ns`.
+pub fn Reader.feed(mut r: Reader, d: [u8], now_ns: u64) {
+    if d.is_empty() { return }
+    r.bytes += d.len()
+    if !r.over {
+        if r.kept.len() + d.len() <= r.cap { r.kept.push_bytes(d) } else { r.over = true; r.kept = std.bytes.Bytes.new() }
+    }
+    if !r.events {
+        if r.first_token_ns == 0 { r.first_token_ns = now_ns }
+        return
+    }
+    let at: u64 = 0
+    while at < d.len() {
+        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
+        if !r.skipping {
+            if r.line.len() + nl - at > MAX_EVENT { r.skipping = true; r.line = std.bytes.Bytes.new() } else { r.line.push_bytes(d[at..nl]) }
+        }
+        if nl == d.len() { break }
+        at = nl + 1
+        if r.skipping { r.skipping = false } else { r.end_line(now_ns) }
+        r.line.clear()
+    }
+}
+
+priv fn Reader.end_line(mut r: Reader, now_ns: u64) {
+    let line = std.mem.replace(mut r.line, std.bytes.Bytes.new())
+    let d = line.view_of()
+    if std.bytes.starts_with(d, "data:") {
+        // Most events are plain text after the first one. They need no parser.
+        let counts = holds(d, "\"usage") || holds(d, "\"error")
+        if !r.tool && (holds(d, "tool_use") || holds(d, "tool_calls") || holds(d, "function_call")) { r.tool = true }
+        if counts || r.first_token_ns == 0 || r.model.is_empty() {
+            // A cut or damaged event tells nothing and harms nothing.
+            tolerate(try r.event(d[5..], now_ns))
+        }
+    }
+    r.line = move line
+}
+
+/// Whether an event carries output, as opposed to a greeting or a ping.
+priv fn has_output(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let kind = root.opt_str("type")? ?? ""
+    if !kind.is_empty() { return kind.ends_with("delta") && kind != "message_delta" }
+    if root.opt_field("candidates")?.is_some() { return true }
+    let .Some(choices) = root.opt_field("choices")? else { return false }
+    let .Some(choice) = choices.next_elem()? else { return false }
+    let .Some(delta) = choice.opt_field("delta")? else { return false }
+    while delta.next_field()? is .Some(f) {
+        if std.json.key_eq(f.key_raw, "role") { continue }
+        match f.value.kind()? {
+            .Null => continue,
+            .Str => { if !f.value.as_str_raw()?.is_empty() { return true } },
+            .Array | .Object | .Number | .Bool => return true,
+        }
+    }
+    false
+}
+
+priv fn Reader.event(mut r: Reader, d: [u8], now_ns: u64) fails { std.json.Bad } {
+    let from = std.json.skip_ws(d, 0)
+    if from >= d.len() || d[from] != '{' { return }
+    let root = std.json.Cursor.new(d[from..])
+    r.document(root)?
+    if r.first_token_ns == 0 && has_output(root)? { r.first_token_ns = now_ns }
+}
+
+/// The parts events and whole answers have in common.
+priv fn Reader.document(mut r: Reader, root: std.json.Cursor) fails { std.json.Bad } {
+    let places: Vec<std.json.Cursor> = [root]
+    for key in ["message", "response"] {
+        if root.opt_field(key)? is .Some(c) && c.kind()? == .Object { places.push(c) }
+    }
+    for c in places {
+        for key in ["usage", "usageMetadata"] { if c.opt_field(key)? is .Some(u) { r.tokens.read(u)? } }
+        for key in ["model", "modelVersion"] {
+            if r.model.is_empty() && c.opt_field(key)? is .Some(m) && m.kind()? == .Str { r.model = m.as_str()? }
+        }
+        if r.error.is_empty() && c.opt_field("error")? is .Some(e) { r.error = error_name(e)? }
+    }
+}
+
+priv fn error_name(e: std.json.Cursor) -> str fails { std.json.Bad } {
+    match e.kind()? {
+        .Str => clip(e.as_str()?, 120),
+        .Object => {
+            for key in ["type", "code", "status", "message"] {
+                if e.opt_field(key)? is .Some(v) && v.kind()? == .Str { return clip(v.as_str()?, 120) }
+            }
+            "error"
+        },
+        .Null | .Bool | .Number | .Array => "",
+    }
+}
+
+pub fn clip(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { s[0..s.floor_char_boundary(most)].clone() } }
+
+/// The body is over. A whole answer is read now, if it was small enough to keep.
+pub fn Reader.end(mut r: Reader, now_ns: u64) {
+    if r.events { if !r.line.is_empty() { r.end_line(now_ns) }; return }
+    if r.over || r.kept.is_empty() { return }
+    let kept = std.mem.replace(mut r.kept, std.bytes.Bytes.new())
+    let d = kept.view_of()
+    if holds(d, "tool_use") || holds(d, "\"tool_calls\"") || holds(d, "function_call") { r.tool = true }
+    tolerate(try {
+        let from = std.json.skip_ws(d, 0)
+        if from < d.len() && d[from] == '{' { r.document(std.json.Cursor.new(d[from..]))? }
+    })
+    r.kept = move kept
+}
+
+/// Who answers: by the name of the host, else by the shape of the request.
+pub fn provider_of(host: str, target: str) -> str {
+    for pair in [
+        ("anthropic", "claude"), ("claude", "claude"), ("chatgpt", "codex"), ("openai", "openai"), ("googleapis", "gemini"), ("openrouter", "openrouter"),
+        ("groq", "groq"), ("mistral", "mistral"), ("deepseek", "deepseek"), ("x.ai", "xai"),
+    ] { if host.contains(pair.0) { return pair.1.clone() } }
+    if target.contains("/v1/messages") { return "claude" }
+    if target.contains("/chat/completions") || target.contains("/responses") || target.contains("/v1/embeddings") { return "openai" }
+    if target.contains(":generateContent") || target.contains(":streamGenerateContent") { return "gemini" }
+    "unknown"
+}

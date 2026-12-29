@@ -1,0 +1,505 @@
+namespace bproxy
+
+// The torture checks of `bproxy http`. Each one starts the built program and talks to it over real sockets.
+
+pub fn Running.kill(move r: Running) needs { std.sys.Process } {
+    let Running { child, port: _, said: _ } = move r
+    std.sys.IoChild.abort(move child)
+}
+
+const OPENING: str = "{\"model\":\"claude-sample-1\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+
+priv fn same(what: str, got: str, want: str) fails { Flaw } {
+    if got != want { fail Flaw { why: "$what: got ${clip(got, 200)} instead of ${clip(want, 200)}" } }
+}
+
+priv fn same_count(what: str, got: u64, want: u64) fails { Flaw } {
+    if got != want { fail Flaw { why: "$what: got $got instead of $want" } }
+}
+
+pub fn check_bytes(l: Lab, u: Upstream) -> str needs { std.sys.Net, std.os.Libc, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let p = l.serve(["--upstream", u.url()])?
+    defer Running.kill(move p)
+    let c = Client.connect(p.port)?
+    defer Client.close(move c)
+    // Odd blanks, a key that is there twice, escapes and other alphabets: nothing may be put in order.
+    let odd = "{ \"b\" : 1,\"a\":1e3 , \"a\":\"\\u00e5 \\/ åäö 漢字\"}\n "
+    c.send(request("POST", "/v1/echo?x=1&y=%2F", "Authorization: Bearer passesthrough1\r\nX-Odd:   kept  \r\nConnection: keep-alive, X-Hop\r\nX-Hop: gone\r\n", odd).view_of())?
+    let r = c.receive("POST")?
+    same_count("status", r.status, 200)?
+    let (head, body) = u.seen.with { mut s => (s.heads[0].clone(), s.bodies[0].clone()) }
+    same("the request body changed", body, odd)?
+    need(head.starts_with("POST /v1/echo?x=1&y=%2F HTTP/1.1\r\n"), "the request line changed: $head")?
+    need(head.contains("Authorization: Bearer passesthrough1\r\n"), "the upstream did not get the key")?
+    need(head.contains("X-Odd: kept\r\n") && !head.contains("X-Hop"), "headers got lost, or a hop header got through")?
+    need(head.contains("Host: 127.0.0.1:${u.port}\r\n"), "the upstream got the wrong Host")?
+    // On the same connection: a chunked request, answers without a body, and early hints.
+    c.send("POST /v1/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nTrailer: x\r\n\r\n")?
+    same("a chunked request", c.receive("POST")?.text(), "{\"got\":\"hello world\"}")?
+    c.send(request("GET", "/v1/empty", "", "").view_of())?
+    same_count("no content", c.receive("GET")?.status, 204)?
+    c.send(request("HEAD", "/v1/head", "", "").view_of())?
+    let h = c.receive("HEAD")?
+    need(h.whole && h.body.len() == 0 && h.head.contains("Content-Length: 500"), "HEAD went wrong")?
+    c.send(request("GET", "/v1/hints", "", "").view_of())?
+    same("early hints", c.receive("GET")?.text(), "ok")?
+    // The upstream hangs up after its answer. The next request gets a new connection.
+    for _ in 0..3 {
+        c.send(request("GET", "/v1/then-close", "", "").view_of())?
+        same("an upstream that hangs up", c.receive("GET")?.text(), "{\"n\":1}")?
+    }
+    // Two requests at once.
+    let two = request("GET", "/v1/fast", "", "")
+    two.push_bytes(request("POST", "/v1/echo", "", "2").view_of())
+    c.send(two.view_of())?
+    same("the first of two", c.receive("GET")?.text(), "{\"ok\":true}")?
+    same("the second of two", c.receive("POST")?.text(), "{\"got\":\"2\"}")?
+    let open = fetch(p.port, "GET", "/v1/until-close", "", "")?
+    same("a body without a length", open.text(), "{\"usage\":{\"input_tokens\":2,\"output_tokens\":3}}")?
+    let big = fetch(p.port, "GET", "/v1/big", "", "")?
+    same_count("the large answer", big.body.len(), 64 * 1_048_576)?
+    "bodies, heads, chunks, HEAD, 204, early hints, pipelined requests and 64 MiB arrived unchanged"
+}
+
+pub fn check_stream(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone()])?
+    defer Running.kill(move p)
+    let direct = fetch(u.port, "POST", "/v1/messages/stream", "", OPENING)?
+    let r = fetch(p.port, "POST", "/v1/messages/stream", "", OPENING)?
+    need(r.whole && r.raw.view_of() == direct.raw.view_of(), "the stream differs from the one the upstream sent")?
+    // The upstream sends its first event at once and then waits for 150 ms, five times altogether 390 ms.
+    need(r.first_ns < 120 * NS_PER_MS, "the first event was held back for ${ms_of(r.first_ns)} ms")?
+    need(r.last_ns > 350 * NS_PER_MS, "the stream ended too early")?
+    let _ = fetch(p.port, "POST", "/v1/chat/completions", "", "{\"model\":\"sample-4\",\"stream\":true}")?
+    let all = wait_records(log, 2)?
+    let a = all[0].clone()
+    let usage = "${a.input_tokens} ${a.output_tokens} ${a.cached_tokens} ${a.cache_write_tokens} ${a.total_tokens}"
+    same("tokens of the Anthropic stream", usage, "25 42 40 5 112")?
+    let ttft = a.ttft_ms ?? 0.0
+    need(ttft >= 145.0 && ttft < 260.0, "the first token came after 150 ms, but the log says $ttft")?
+    need(a.stream && a.ok && a.model == "claude-sample-1" && a.provider == "claude", "the record is wrong: ${a.model} ${a.provider} ${a.error}")?
+    let b = all[1].clone()
+    same("tokens of the OpenAI stream", "${b.input_tokens} ${b.output_tokens} ${b.cached_tokens} ${b.total_tokens}", "30 9 12 39")?
+    need((b.ttft_ms ?? 0.0) >= 35.0 && b.model == "sample-4" && b.provider == "openai", "an empty first delta was taken for a token")?
+    "first event after ${ms_of(r.first_ns)} ms of ${ms_of(r.last_ns)} ms, ttft_ms=$ttft, tokens right for both dialects"
+}
+
+priv fn round_trips(port: u16, count: u64) -> Vec<f64> needs { std.sys.Net, std.os.Libc } fails { Flaw } {
+    let c = Client.connect(port)?
+    defer Client.close(move c)
+    let out: Vec<f64> = []
+    for i in 0..count {
+        // Every body is new, so that this is no loop either.
+        let r = request("POST", "/v1/fast", "", "{\"model\":\"m\",\"n\":$i}")
+        let t0 = std.perf.now_ns()
+        c.send(r.view_of())?
+        let _ = c.receive("POST")?
+        out.push((std.perf.now_ns() - t0).to_f64() / 1000.0)
+    }
+    sort_numbers(mut out)
+    out
+}
+
+pub fn check_speed(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone(), "--quota-out", l.path("quota.json")])?
+    defer Running.kill(move p)
+    let _ = round_trips(p.port, 50)?
+    let direct = round_trips(u.port, 1000)?
+    let through = round_trips(p.port, 1000)?
+    let added = percentile(through, 50) - percentile(direct, 50)
+    let slow = percentile(through, 95) - percentile(direct, 95)
+    need(added < 1000.0, "bproxy adds ${round2(added)} us at the median")?
+    let all = wait_records(log, 1050)?
+    let own: Vec<f64> = [r.overhead_us.to_f64() for r in all]
+    sort_numbers(mut own)
+    need(percentile(own, 95) < 1000.0, "bproxy measured ${percentile(own, 95)} us of its own at the 95th percentile")?
+    "added per round trip: p50 ${round2(added)} us, p95 ${round2(slow)} us over 1000 requests with log and quota on; own time p50 ${percentile(own, 50)} us, p95 ${percentile(own, 95)} us"
+}
+
+/// Everything below was sent or received. None of it may be on the disk.
+const HIDDEN: [str; 6] = ["SECRET", "aGVhZFNFQ1JFVA", "sk-ant-", "ghp_", "gho_", "hunter2"]
+
+priv fn scan(path: str) -> u64 needs { std.sys.Fs } fails { Flaw } {
+    let text = read_file(path)?
+    for word in HIDDEN { need(!text.contains(word), "$word is in $path")? }
+    text.len()
+}
+
+pub fn check_secrets(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let quota = l.path("quota.json")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone(), "--log-requests", "--quota-out", quota.clone(), "--account", "ghp_accountSECRETaaaaaaaaaaaaaaaaaaaaa1"])?
+    defer Running.kill(move p)
+    let heads = "Authorization: Bearer sk-ant-api03-headSECRETaaaaaaaaaaaaaa\r\nx-api-key: sk-ant-api03-headSECRETbbbbbbbbbbbbbb\r\napi-key: plainheadSECRETcccc\r\nCookie: sid=headSECRETdddd\r\nProxy-Authorization: Basic aGVhZFNFQ1JFVA==\r\n"
+    let body = "{\"model\":\"m\",\"password\":\"hunter2\",\"note\":\"line\\ngho_bodySECRETaaaaaaaaaaaaaaaaaaaaaaa1 and \\u0022sk-proj-bodySECRETbbbbbbbbbbbbbbbbb\\u0022\",\"messages\":[{\"role\":\"user\",\"content\":\"Authorization: Bearer bodySECRETcccccccccccc1234\"}]}"
+    let r = fetch(p.port, "POST", "/v1/leaky?key=querySECRETaaaaaaaaaaa&api_key=sk-ant-querySECRETbbbbb", heads, body)?
+    same("the client has to get the real answer", r.text(), LEAKY)?
+    need(r.head.contains("cookieresponseSECRETdddd"), "the client did not get its cookie")?
+    let streamed = fetch(p.port, "POST", "/v1/leaky-stream", heads, body)?
+    need(streamed.text().contains("ghp_streamSECRET"), "the client did not get the real stream")?
+    // A token that comes in three events. No single one shows it.
+    let split = fetch(p.port, "POST", "/v1/split-secret", heads, OPENING)?
+    need(split.text().contains("i03-splitSEC"), "the client did not get the real stream")?
+    let _ = fetch(p.port, "POST", "/v1/not-json", "", "ghp_plainSECRETaaaaaaaaaaaaaaaaaaaaaa1\r\nsk-ant-plainSECRETaaaaaaa")?
+    let all = wait_records(log, 4)?
+    u.seen.with { mut s => for h in s.heads { if h.contains("/v1/leaky") && !h.contains("headSECRETbbbb") { s.hangups = 99 } } }
+    need(u.hangups() != 99, "the upstream did not get the real key")?
+    let size = scan(log)? + scan(quota)?
+    need(!read_file(log)?.contains("splitSEC") && !read_file(log)?.contains("RETggg"), "pieces of the split token are in the log")?
+    need(all[2].body is .None && !all[2].body_omitted.is_empty(), "the body with the split token was kept")?
+    for r in all { need(r.redacted, "a record does not say that it was redacted")? }
+    let kept = all[0].body ?? ""
+    need(kept.contains("\"input_tokens\":3") && kept.contains(MARK) && kept.contains(" now"), "redaction took more than the secret: $kept")?
+    need((all[0].request ?? "").contains("\"role\":\"user\""), "the request was not kept")?
+    need((std.sys.Fs.lstat(log) catch { e => fail flaw_io("no log", e) }).mode.to_u32() & 511 == 384, "others can read the log")?
+    "22 planted secrets in heads, queries, bodies, streams and split over events: 0 in $size bytes on disk, all delivered"
+}
+
+@derive(std.Json)
+priv struct ReadBack { schema: u64, provider: str, headroom_pct: f64, resets_at: str, recent_429: u64, burn_tokens_per_min: f64, quota_source: str }
+
+priv fn read_quota(path: str) -> ReadBack needs { std.sys.Fs } fails { Flaw } {
+    let text = read_file(path)?
+    std.json.decode_bytes<ReadBack>(text) catch { _ => fail Flaw { why: "the snapshot is no whole JSON: ${clip(text, 200)}" } }
+}
+
+pub fn check_quota(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let path = l.path("quota.json")
+    // An older file that everybody may read has to give way to a private one.
+    try { std.sys.Fs.write_atomic(path, "{}")? } catch { e => fail flaw_io("cannot write", e) }
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone(), "--quota-out", path.clone()])?
+    defer Running.kill(move p)
+    let _ = fetch(p.port, "POST", "/v1/messages", "", "{\"n\":0}")?
+    let r = wait_records(log, 1)?[0].clone()
+    same_count("rate-limit headers in the record", r.ratelimit.len(), 6)?
+    std.time.sleep(std.time.millis(100))
+    let q = read_quota(path)?
+    same("snapshot", "${q.schema} ${q.provider} ${q.headroom_pct.to_u64()} ${q.resets_at} ${q.recent_429} ${q.quota_source}", "1 claude 25 2099-01-01T00:01:00Z 0 bproxy")?
+    need(q.burn_tokens_per_min == 118.0, "burn: ${q.burn_tokens_per_min}")?
+    need((std.sys.Fs.lstat(path) catch { e => fail flaw_io("no snapshot", e) }).mode.to_u32() & 511 == 384, "the snapshot is not 0600")?
+    // A reader never meets half a snapshot, and nothing is left beside it.
+    let reads: u64 = 0
+    for i in 0..60 {
+        let _ = fetch(p.port, "POST", "/v1/messages", "", "{\"n\":${i + 1}}")?
+        for _ in 0..5 { let _ = read_quota(path)?; reads += 1 }
+    }
+    let limited = fetch(p.port, "POST", "/v1/limited", "", "{}")?
+    need(limited.status == 429 && limited.head.contains("retry-after: 120"), "the 429 did not get through")?
+    let _ = wait_records(log, 62)?
+    std.time.sleep(std.time.millis(100))
+    let after = read_quota(path)?
+    need(after.recent_429 == 1 && after.headroom_pct == 0.0, "a 429 leaves ${after.headroom_pct} % and counts ${after.recent_429}")?
+    let left = [e.name.clone() for e in std.sys.Fs.list(l.root) catch { e => fail flaw_io("cannot list", e) }]
+    same_count("files in the folder", left.len(), 2)?
+    "headroom_pct=25, then 0 after a 429; mode 0600; $reads reads during writes were all whole"
+}
+
+pub fn check_damage(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone()])?
+    defer Running.kill(move p)
+    let direct = fetch(u.port, "POST", "/v1/garbage", "", OPENING)?
+    let junk = fetch(p.port, "POST", "/v1/garbage", "", OPENING)?
+    need(junk.whole && junk.raw.view_of() == direct.raw.view_of(), "damaged events were changed on their way")?
+    let cut = fetch(p.port, "POST", "/v1/cut", "", OPENING)?
+    need(cut.status == 200 && !cut.whole && cut.text().contains("message_start"), "a stream that was cut off has to look cut off")?
+    let silent = fetch(p.port, "POST", "/v1/silent", "", OPENING)?
+    same_count("an upstream that hangs up", silent.status, 502)?
+    let all = wait_records(log, 3)?
+    need(all[0].output_tokens == 6 && all[0].input_tokens == 0, "nonsense was counted: ${all[0].input_tokens} ${all[0].output_tokens}")?
+    need(!all[1].ok && all[1].input_tokens == 5 && !all[1].body_omitted.is_empty(), "the cut stream counts as whole")?
+    need(!all[2].ok && all[2].status == 0 || all[2].error == "upstream_broke_off", "the hang-up is not in the log")?
+    let fine = fetch(p.port, "POST", "/v1/messages", "", "{}")?
+    same_count("the request after that", fine.status, 200)?
+    "invalid JSON, invalid UTF-8, a 1.3 MB event, a cut stream and a hang-up: passed on as they were, proxy alive"
+}
+
+/// A conversation in which the same tool has been called `rounds` times with the same outcome.
+priv fn stuck(task: str, rounds: u64) -> str {
+    let out = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$task\"}"
+    for i in 0..rounds {
+        out.push(",{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t$i\",\"name\":\"run_tests\",\"input\":{\"path\":\"a\"}}]}")
+        out.push(",{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t$i\",\"content\":\"1 failed\"}]}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn check_breaker(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone()])?
+    defer Running.kill(move p)
+    for i in 0..6 { same_count("failure ${i + 1}", fetch(p.port, "POST", "/v1/broken", "", "{\"a\":1}")?.status, 500)? }
+    let sent = u.count()
+    let t = fetch(p.port, "POST", "/v1/broken", "", "{\"a\":1}")?
+    same_count("the seventh failure", t.status, 508)?
+    need(t.text().contains("\"loop_detected\"") && t.text().contains("\"repeats\":6") && t.head.contains("x-should-retry: false"), "the answer does not explain itself: ${t.text()}")?
+    same_count("requests that reached the upstream", u.count(), sent)?
+    same_count("another request", fetch(p.port, "POST", "/v1/broken", "", "{\"a\":2}")?.status, 500)?
+    // The history grows, so no two requests are equal.
+    for i in 1..7 { same_count("round $i of the stuck agent", fetch(p.port, "POST", "/v1/messages", "", stuck("fix it", i))?.status, 200)? }
+    let stopped = fetch(p.port, "POST", "/v1/messages", "", stuck("fix it", 7))?
+    need(stopped.status == 508 && stopped.text().contains("run_tests"), "the stuck agent went on: ${stopped.status}")?
+    same_count("another agent with the same tool", fetch(p.port, "POST", "/v1/messages", "", stuck("other task", 1))?.status, 200)?
+    // Success is no loop, however often it is repeated.
+    for _ in 0..20 { same_count("a repeated success", fetch(p.port, "POST", "/v1/fast", "", "{}")?.status, 200)? }
+    let trips: u64 = 0
+    for r in wait_records(log, 36)? { if r.loop_tripped { trips += 1 } }
+    same_count("trips in the log", trips, 2)?
+    let mild = l.serve(["--upstream", u.url(), "--max-loops", "2", "--loop-status", "429", "--loop-window", "1"])?
+    defer Running.kill(move mild)
+    for _ in 0..2 { let _ = fetch(mild.port, "POST", "/v1/broken", "", "{}")? }
+    let m = fetch(mild.port, "POST", "/v1/broken", "", "{}")?
+    need(m.status == 429 && m.head.contains("Retry-After: 1\r\n"), "--loop-status 429 answered ${m.status}")?
+    std.time.sleep(std.time.millis(1100))
+    same_count("after the window", fetch(mild.port, "POST", "/v1/broken", "", "{}")?.status, 500)?
+    let off = l.serve(["--upstream", u.url(), "--max-loops", "0"])?
+    defer Running.kill(move off)
+    for _ in 0..9 { same_count("with --max-loops 0", fetch(off.port, "POST", "/v1/broken", "", "{}")?.status, 500)? }
+    "the 7th identical failure and the 7th identical tool round got 508 and never left; 20 equal successes passed"
+}
+
+pub fn check_replay(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let calls = [("/v1/messages/stream", OPENING), ("/v1/messages", "{\"q\":1}"), ("/v1/chat/completions", "{\"stream\":true}"), ("/v1/broken", "{}"), ("/v1/limited", "{}")]
+    let live: Vec<Reply> = []
+    {
+        let p = l.serve(["--upstream", u.url(), "--log", log.clone()])?
+        defer Running.kill(move p)
+        for (path, body) in calls { live.push(fetch(p.port, "POST", path, "x-api-key: one\r\n", body)?) }
+        let _ = wait_records(log, calls.len())?
+    }
+    let before = u.count()
+    for turn in 0..2 {
+        let p = l.serve(["--replay", log.clone(), "--max-loops", "0"])?
+        defer Running.kill(move p)
+        for round in 0..2 {
+            for i in 0..calls.len() {
+                let r = fetch(p.port, "POST", calls[i].0, "x-api-key: another\r\n", calls[i].1)?
+                need(r.whole && r.status == live[i].status && r.body.view_of() == live[i].body.view_of(), "run $turn, round $round: ${calls[i].0} differs from the recording")?
+                need(r.head.contains("x-bproxy: replay"), "a replay has to call itself one")?
+            }
+        }
+        let miss = fetch(p.port, "POST", "/v1/messages", "", "{\"q\":2}")?
+        need(miss.status == 404 && miss.text().contains("replay_miss"), "a request nobody recorded got ${miss.status}")?
+    }
+    same_count("requests during the replay", u.count(), before)?
+    let empty = l.run(["http", "--replay", l.path("none.jsonl")], "", [])?
+    same_count("a cassette that is not there", empty.code(), 1)?
+    "5 answers, 2 of them streams, came back byte for byte in 2 runs of 2 rounds without any network"
+}
+
+pub fn check_limits(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone(), "--max-body", "1000", "--max-capture", "2000000", "--max-conns", "4"])?
+    defer Running.kill(move p)
+    let large = std.bytes.Bytes.zeroed(1001)
+    same_count("a body over the limit", fetch(p.port, "POST", "/v1/echo", "", large.view_of())?.status, 413)?
+    {
+        let c = Client.connect(p.port)?
+        defer Client.close(move c)
+        c.send("POST /v1/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3e9\r\n")?
+        c.send(large.view_of())?
+        same_count("a chunked body over the limit", c.receive("POST")?.status, 413)?
+    }
+    let fat = std.bytes.Bytes.new()
+    for _ in 0..70_000 { fat.push_byte('a') }
+    same_count("a head over the limit", fetch(p.port, "GET", "/v1/fast", "X-Fat: ${text_of(fat.view_of())}\r\n", "")?.status, 431)?
+    same_count("what the upstream saw", u.count(), 0)?
+    // Two lengths, or a length and chunks: the way requests are smuggled past a proxy.
+    for bad in ["Content-Length: 1\r\nContent-Length: 2\r\n", "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n", "Content-Length: +1\r\n", "Transfer-Encoding: gzip, chunked\r\n", "Bad Name: x\r\n"] {
+        same_count("a smuggled request", fetch(p.port, "GET", "/v1/fast", bad, "")?.status, 400)?
+    }
+    same_count("a WebSocket", fetch(p.port, "GET", "/v1/fast", "Connection: Upgrade\r\nUpgrade: websocket\r\n", "")?.status, 501)?
+    same_count("what the upstream saw", u.count(), 0)?
+    let big = fetch(p.port, "GET", "/v1/big", "", "")?
+    same_count("an answer over the capture limit", big.body.len(), 64 * 1_048_576)?
+    let r = wait_records(log, 1)?[0].clone()
+    need(r.body is .None && r.res_bytes == 64 * 1_048_576 && r.body_omitted.contains("capture limit"), "the large answer went into the log")?
+    let held: Vec<u16> = []
+    {
+        let a = Client.connect(p.port)?
+        defer Client.close(move a)
+        let b = Client.connect(p.port)?
+        defer Client.close(move b)
+        let c = Client.connect(p.port)?
+        defer Client.close(move c)
+        let d = Client.connect(p.port)?
+        defer Client.close(move d)
+        std.time.sleep(std.time.millis(100))
+        let e = Client.connect(p.port)?
+        defer Client.close(move e)
+        e.send(request("POST", "/v1/echo", "", "{}").view_of())?
+        held.push(e.receive("POST")?.status.to_u16())
+    }
+    need(held == [503u16], "a fifth connection got ${held[0]}")?
+    std.time.sleep(std.time.millis(200))
+    same_count("after they left", fetch(p.port, "GET", "/v1/fast", "", "")?.status, 200)?
+    "413, 431, 400, 501 and 503 where they belong, nothing smuggled, a 64 MiB answer passed but not logged"
+}
+
+pub fn check_hangup(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone()])?
+    defer Running.kill(move p)
+    {
+        let c = Client.connect(p.port)?
+        defer Client.close(move c)
+        c.send(request("POST", "/v1/endless", "", OPENING).view_of())?
+        std.time.sleep(std.time.millis(150))
+    }
+    let left = std.perf.now_ns()
+    while u.hangups() == 0 {
+        need(std.perf.now_ns() - left < 3 * NS_PER_S, "the upstream still sends to a client that has left")?
+        std.time.sleep(std.time.millis(5))
+    }
+    let took = std.perf.now_ns() - left
+    let r = wait_records(log, 1)?[0].clone()
+    same("the record", r.error, "client_gone")?
+    "the upstream was let go ${ms_of(took)} ms after its client left"
+}
+
+pub fn check_shutdown(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone()])?
+    let port = p.port
+    let pid = p.child.pid().to_u64()
+    let failed: Option<Flaw> = try {
+        // One client that idles, one that never reads its 64 MiB, one in the middle of a stream.
+        let idle = Client.connect(port)?
+        defer Client.close(move idle)
+        let stuck_one = Client.connect(port)?
+        defer Client.close(move stuck_one)
+        stuck_one.send(request("GET", "/v1/big", "", "").view_of())?
+        let busy = Client.connect(port)?
+        defer Client.close(move busy)
+        busy.send(request("POST", "/v1/messages/stream", "", OPENING).view_of())?
+        std.time.sleep(std.time.millis(100))
+        tolerate(try std.sys.Process.kill(pid, std.os.SIGTERM))
+        let r = busy.receive("POST")?
+        need(r.whole && r.text().contains("message_stop"), "the stream was cut off by the shutdown")?
+        .None
+    } catch { e => .Some(e) }
+    let (ended, took) = Running.stop(move p)?
+    if failed is .Some(f) { fail f.clone() }
+    need(ended is .Code { code } && code == 0, "bproxy did not end with 0")?
+    need(took < 4 * NS_PER_S, "the shutdown took ${ms_of(took)} ms")?
+    need(!is_alive(pid), "the process is still there")?
+    let again = try { Client.connect(port)? }
+    match move again { .Ok(c) => { Client.close(move c); fail Flaw { why: "the port is still open" } }, .Err(_) => () }
+    let whole: u64 = 0
+    for r in wait_records(log, 1)? { if r.ok { whole += 1 } }
+    need(whole >= 1 && read_file(log)?.ends_with("\n"), "the last record did not reach the log")?
+    // The port is free for the next one at once.
+    let next = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})? } catch { e => fail flaw_io("the port is not free again", e) }
+    std.sys.Net.close_quiet(move next)
+    "SIGTERM: the running stream ended well, an idle and a stuck client were dropped, exit 0 after ${ms_of(took)} ms"
+}
+
+pub fn check_crowd(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone(), "--quota-out", l.path("quota.json")])?
+    defer Running.kill(move p)
+    let port = p.port
+    let wrong = Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for t in 0..24 {
+            tasks.push(fork {
+                for i in 0..25 {
+                    let said = "client $t request $i"
+                    let r = try { fetch(port, "POST", "/v1/echo", "", said)? }
+                    let good = r is .Ok(a) && a.text() == "{\"got\":\"$said\"}"
+                    if !good { let _ = wrong.fetch_add(1, std.sync.Ordering.AcqRel) }
+                }
+            })
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    same_count("wrong answers", wrong.load(std.sync.Ordering.Acquire), 0)?
+    let all = wait_records(log, 600)?
+    same_count("records", all.len(), 600)?
+    same_count("lines", times_in(read_file(log)?, "\n"), 600)?
+    "24 clients with 25 requests each: 600 right answers, 600 whole records"
+}
+
+pub fn check_impostor(l: Lab) -> str
+    needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    let i = Impostor.open()?
+    defer Impostor.close(move i)
+    let result: Result<Reply, Flaw> = .Err(Flaw { why: "not run" })
+    let forged: Result<(), Flaw> = .Ok(())
+    scope {
+        let work = fork { try { i.work()? } }
+        result = try {
+            let p = l.serve(["--upstream", "https://127.0.0.1:${i.port}"])?
+            defer Running.kill(move p)
+            fetch(p.port, "POST", "/v1/messages", "Authorization: Bearer sk-ant-api03-notforyou\r\n", "{}")?
+        }
+        i.stop.store(true, std.sync.Ordering.Release)
+        forged = std.tasks.Task.join_ok(move work)
+    }
+    forged?
+    let r = result?
+    need(i.visits.load(std.sync.Ordering.Acquire) >= 1, "bproxy never tried")?
+    same_count("status", r.status, 502)?
+    same_count("bytes the impostor could read", i.heard.load(std.sync.Ordering.Acquire), 0)?
+    need(r.text().contains("certificate"), "the answer does not name the reason: ${r.text()}")?
+    "a certificate from an unknown authority: 502, and the key was never sent"
+}
+
+pub fn check_refusals(l: Lab) -> str needs { std.sys.Net, std.os.Libc, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let twice = l.path("same.jsonl")
+    let wrong: Vec<Vec<str>> = [
+        ["http"], ["http", "--upstream", "ftp://x"], ["http", "--upstream", "http://user:pw@x"], ["http", "--upstream", "http://x", "--listen", "0.0.0.0:0"],
+        ["http", "--upstream", "http://x", "--max-loops", "many"], ["http", "--upstream", "http://x", "--unknown"],
+        ["http", "--upstream", "http://x", "--log", twice.clone(), "--quota-out", twice.clone()], ["mcp"], ["mcp", "--log"], ["stats"], ["inspect", "a", "b"], ["nonsense"],
+    ]
+    for args in wrong {
+        let r = l.run(args, "", [])?
+        need(r.code() == 2 && r.err.starts_with("bproxy: ") && r.out.is_empty(), "$args ended with ${r.code()}: ${r.err}")?
+    }
+    for name in ["http", "mcp", "stats", "inspect", "doctor", "torture-check"] {
+        let r = l.run([name.clone(), "--help"], "", [])?
+        need(r.code() == 0 && r.out.contains("bproxy $name"), "$name --help ended with ${r.code()}")?
+    }
+    same("--version", l.run(["--version"], "", [])?.out, "bproxy $VERSION\n")?
+    // Nobody listens here: the port was just given back.
+    let gone = Upstream.open()?
+    let url = gone.url()
+    Upstream.close(move gone)
+    let p = l.serve(["--upstream", url])?
+    defer Running.kill(move p)
+    let r = fetch(p.port, "GET", "/", "", "")?
+    need(r.status == 502 && r.text().contains("upstream_unreachable"), "an upstream that is down gives ${r.status}")?
+    let off = l.run(["http", "--upstream", "http://127.0.0.1:1"], "", ["BPROXY_OFF=1"])?
+    same_count("BPROXY_OFF=1 bproxy http", off.code(), 78)?
+    "12 wrong command lines exit with 2, all helps with 0, a dead upstream gives 502, BPROXY_OFF=1 gives 78"
+}
+
+pub fn check_reports(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    {
+        let p = l.serve(["--upstream", u.url(), "--log", log.clone(), "--max-loops", "2"])?
+        defer Running.kill(move p)
+        for i in 0..3 { let _ = fetch(p.port, "POST", "/v1/messages", "", "{\"i\":$i}")? }
+        for _ in 0..3 { let _ = fetch(p.port, "POST", "/v1/limited", "", "{}")? }
+        let _ = wait_records(log, 6)?
+    }
+    // A crash can cut the last line.
+    let text = read_file(log)?
+    try { std.sys.Fs.write_atomic(log, "$text{\"v\":1,\"kind\":\"ht")? } catch { e => fail flaw_io("cannot write", e) }
+    let s = std.json.decode_bytes<Stats>(l.run(["stats", log.clone(), "--json"], "", [])?.out) catch { _ => fail Flaw { why: "stats --json is no JSON" } }
+    same("stats", "${s.calls} ${s.errors} ${s.loop_trips} ${s.status_429} ${s.input_tokens} ${s.output_tokens} ${s.cached_tokens} ${s.total_tokens} ${s.bad_lines}", "6 3 1 2 33 21 300 354 1")?
+    let lines = std.json.decode_bytes<Vec<Line>>(l.run(["inspect", log.clone(), "--errors-only", "--limit", "2", "--json"], "", [])?.out) catch { _ => fail Flaw { why: "inspect --json is no JSON" } }
+    need(lines.len() == 2 && lines[1].loop_tripped && lines[1].n == 6 && lines[0].status == 429, "inspect shows the wrong records")?
+    let plain = l.run(["inspect", log.clone()], "", [])?
+    same_count("lines of inspect", times_in(plain.out, "\n"), 6)?
+    let d = l.run(["doctor"], "", [])?
+    need(d.code() == 0 && d.out.contains("ok"), "doctor: ${d.out}")?
+    "stats and inspect agree with what was sent, a cut last line is counted and skipped"
+}

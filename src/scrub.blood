@@ -1,0 +1,204 @@
+namespace bproxy
+
+// Nothing reaches a disk before it has been through this file. Three layers:
+//
+// 1. JSON is cleaned value by value, so a cleaned document is still a document. `bsafe` judges the names
+//    of the keys and the text of the values.
+// 2. Everything else goes through `bsafe` as text.
+// 3. The finished log line is searched once more for the shapes of known tokens (`scrub_known`). That pass
+//    only ever swaps token characters for a mark, so it cannot break the JSON around them.
+
+pub const MARK: str = "[REDACTED]"
+
+priv struct Shape { head: str, least: u64, anywhere: bool = true }
+
+/// `anywhere` heads are distinctive enough to be found in the middle of a word too.
+const SHAPES: [Shape; 25] = [
+    Shape { head: "sk-ant-", least: 4 }, Shape { head: "sk-proj-", least: 4 }, Shape { head: "sk-or-", least: 4 },
+    Shape { head: "sk-", least: 8, anywhere: false }, Shape { head: "sk_live_", least: 6 }, Shape { head: "sk_test_", least: 6 },
+    Shape { head: "ghp_", least: 6 }, Shape { head: "gho_", least: 6 }, Shape { head: "ghu_", least: 6 },
+    Shape { head: "ghs_", least: 6 }, Shape { head: "ghr_", least: 6 }, Shape { head: "github_pat_", least: 6 },
+    Shape { head: "glpat-", least: 8 }, Shape { head: "xoxb-", least: 6 }, Shape { head: "xoxp-", least: 6 },
+    Shape { head: "xoxa-", least: 6 }, Shape { head: "xoxr-", least: 6 }, Shape { head: "xoxs-", least: 6 },
+    Shape { head: "xapp-", least: 6 }, Shape { head: "AKIA", least: 16 }, Shape { head: "ASIA", least: 16 },
+    Shape { head: "AIza", least: 20 }, Shape { head: "hf_", least: 20, anywhere: false },
+    Shape { head: "gsk_", least: 16, anywhere: false }, Shape { head: "xai-", least: 16, anywhere: false },
+]
+
+priv fn in_token(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' }
+
+/// Whether a word can begin at `i`: after a character that is none, or after an escape such as `\n` or `\u0022`.
+priv fn fresh(d: [u8], i: u64) -> bool {
+    i == 0 || !std.text.is_ascii_alnum(d[i - 1]) || (i > 1 && d[i - 2] == '\\')
+        || (i > 5 && d[i - 6] == '\\' && d[i - 5] == 'u')
+}
+
+priv fn run_end(d: [u8], from: u64) -> u64 {
+    let end = from
+    while end < d.len() && in_token(d[end]) { end += 1 }
+    end
+}
+
+/// The end of the credential after `Bearer`, or `None` for a sentence about bearer tokens.
+priv fn bearer_end(d: [u8], i: u64) -> Option<(u64, u64)> {
+    if d.len() - i < 15 || !std.bytes.eq_ignore_ascii_case(d, i, i + 6, "bearer") { return .None }
+    let from = i + 6
+    while from < d.len() && (d[from] == ' ' || d[from] == '+') { from += 1 }
+    if from == i + 6 { return .None }
+    let end = from
+    let odd = false
+    while end < d.len() && (in_token(d[end]) || d[end] == '/' || d[end] == '+' || d[end] == '=' || d[end] == '~') {
+        if std.text.is_ascii_digit(d[end]) || std.text.is_ascii_upper(d[end]) { odd = true }
+        end += 1
+    }
+    if end - from >= 8 && (odd || end - from >= 24) { .Some((from, end)) } else { .None }
+}
+
+/// Copies `d` to `out` without the tokens it knows by their shape. Answers how many it took out.
+pub fn scrub_known(d: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let hits: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if b != 's' && b != 'g' && b != 'x' && b != 'A' && b != 'h' && b != 'b' && b != 'B' { i += 1; continue }
+        let cut: Option<(u64, u64)> = .None
+        if (b == 'b' || b == 'B') && fresh(d, i) { cut = bearer_end(d, i) } else {
+            for shape in SHAPES {
+                if b != shape.head.byte(0) || !std.bytes.starts_with(d[i..], shape.head) { continue }
+                if !shape.anywhere && !fresh(d, i) { continue }
+                let end = run_end(d, i + shape.head.len())
+                if end - i - shape.head.len() >= shape.least { cut = .Some((i, end)); break }
+            }
+        }
+        if cut is .Some(hit) {
+            out.push_bytes(d[from..hit.0])
+            out.push_str(MARK)
+            from = hit.1
+            i = hit.1
+            hits += 1
+        } else { i += 1 }
+    }
+    out.push_bytes(d[from..])
+    hits
+}
+
+/// Text that is no JSON: a path, an error message, a plain body.
+pub fn clean_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let _ = scrub_known(bsafe.redact.redact(s), mut out)
+    out.into_str_lossy()
+}
+
+/// Cleaned content, whether anything was taken out, and the text a stream spelled out piece by piece.
+pub struct Cleaned { pub out: std.bytes.Bytes, pub hits: u64 = 0, pub spelled: std.bytes.Bytes }
+
+pub fn Cleaned.new(room: u64) -> Cleaned {
+    Cleaned { out: std.bytes.Bytes.with_capacity(room), spelled: std.bytes.Bytes.new() }
+}
+
+/// Past the closing quote of the string that opens at `at`.
+priv fn string_end(d: [u8], at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < d.len() {
+        i = std.bytes.find_byte2(d, i, d.len(), '"', '\\')
+        if i >= d.len() { return .None }
+        if d[i] == '"' { return .Some(i + 1) }
+        i += 2
+    }
+    .None
+}
+
+/// Keys under which streams send their text in pieces.
+priv fn is_piece(key: [u8]) -> bool {
+    for k in ["text", "content", "partial_json", "thinking", "arguments", "delta", "refusal"] { if std.bytes.eq(key, k) { return true } }
+    false
+}
+
+/// Cleans one JSON document into `c.out`. Only strings change. Answers `false`, with `c` as it was, if `d` is
+/// not JSON.
+pub fn clean_json(d: [u8], mut c: Cleaned) -> bool {
+    let valid = try { let at: u64 = 0; std.json.skip_value(d, mut at)?; std.json.skip_ws(d, at) == d.len() }
+        catch { std.json.Bad { .. } => false }
+    if !valid { return false }
+    let key: [u8] = ""
+    let secret = false
+    let i: u64 = 0
+    while i < d.len() {
+        let quote = std.bytes.find_byte(d, i, d.len(), '"')
+        c.out.push_bytes(d[i..quote])
+        if quote == d.len() { break }
+        let end = string_end(d, quote) ?? d.len()
+        let raw = d[quote..end]
+        i = end
+        let after = std.json.skip_ws(d, end)
+        if after < d.len() && d[after] == ':' {
+            key = d[quote + 1..end - 1]
+            secret = key.len() < 128 && bsafe.redact.is_secret_key(text_of(key))
+            // A key can hold a token too, such as a map from credentials to users.
+            c.hits += scrub_known(raw, mut c.out)
+            continue
+        }
+        clean_string(raw, secret, is_piece(key), mut c)
+    }
+    true
+}
+
+priv fn clean_string(raw: [u8], secret: bool, piece: bool, mut c: Cleaned) {
+    if raw.len() <= 2 { c.out.push_bytes(raw); return }
+    if secret {
+        c.hits += 1
+        std.json.push_str(mut c.out, MARK)
+        return
+    }
+    let plain = try { std.json.Cursor.new(raw).as_str()? } catch { std.json.Bad { .. } => text_of(raw) }
+    let clean = clean_text(plain)
+    if clean == plain { c.out.push_bytes(raw) } else {
+        c.hits += 1
+        std.json.push_str(mut c.out, clean)
+    }
+    if piece { c.spelled.push_str(clean) }
+}
+
+/// Cleans a stream of server-sent events line by line; `data:` lines that hold JSON stay JSON.
+pub fn clean_events(d: [u8], mut c: Cleaned) {
+    let at: u64 = 0
+    while at < d.len() {
+        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
+        let stop = if nl > at && d[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = d[at..stop]
+        let from: u64 = if std.bytes.starts_with(line, "data: ") { 6 } else if std.bytes.starts_with(line, "data:") { 5 } else { 0 }
+        if from == 0 || (line.len() > from && line[from] != '{' && line[from] != '[') { clean_line(line, mut c) } else {
+            c.out.push_bytes(line[0..from])
+            if line.len() > from && !clean_json(line[from..], mut c) { clean_line(line[from..], mut c) }
+        }
+        let next = if nl < d.len() { nl + 1 } else { nl }
+        c.out.push_bytes(d[stop..next])
+        at = next
+    }
+}
+
+priv fn clean_line(line: [u8], mut c: Cleaned) {
+    if line.is_empty() { return }
+    let plain = text_of(line)
+    let clean = clean_text(plain)
+    if clean != plain { c.hits += 1 }
+    c.out.push_str(clean)
+}
+
+/// Cleans a body of any kind. `None` means that it must not be kept: a token was sent in pieces, and no
+/// single event shows it.
+pub fn clean_body(d: [u8], events: bool) -> Option<Cleaned> {
+    let c = Cleaned.new(d.len() + 64)
+    if events { clean_events(d, mut c) } else if !clean_json(d, mut c) { clean_lines(d, mut c) }
+    let probe = std.bytes.Bytes.with_capacity(c.spelled.len())
+    if scrub_known(c.spelled.view_of(), mut probe) > 0 { return .None }
+    .Some(c)
+}
+
+priv fn clean_lines(d: [u8], mut c: Cleaned) {
+    let plain = text_of(d)
+    let clean = clean_text(plain)
+    if clean != plain { c.hits += 1 }
+    c.out.push_str(clean)
+}

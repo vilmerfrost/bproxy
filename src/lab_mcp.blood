@@ -1,0 +1,71 @@
+namespace bproxy
+
+// The bench for `bproxy mcp`: a client that talks line by line to a running wiretap.
+
+/// A running `bproxy mcp`, with its input open.
+pub linear struct Talk { pub child: std.sys.IoChild, priv said: std.bytes.Bytes }
+
+pub fn Lab.talk(l: Lab, args: Vec<str>, server: Vec<str>) -> Talk needs { std.sys.Process, std.sys.Env } fails { Flaw } {
+    let full: Vec<str> = ["mcp"]
+    for a in args { full.push(a.clone()) }
+    full.push("--")
+    full.push(l.program.clone())
+    full.push("mock-mcp")
+    for a in server { full.push(a.clone()) }
+    let child = try { std.sys.spawn_io(l.command(full, []), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })? }
+        catch { e => fail flaw_io("cannot start bproxy mcp", e) }
+    Talk { child: move child, said: std.bytes.Bytes.new() }
+}
+
+pub fn Talk.tell(mut t: Talk, line: str) fails { Flaw } {
+    try { t.child.write_all("$line\n")? } catch { e => fail flaw_io("bproxy mcp does not listen", e) }
+}
+
+/// The next line, without its newline.
+pub fn Talk.hear(mut t: Talk) -> str fails { Flaw } {
+    while true {
+        let nl = std.bytes.find_byte(t.said.view_of(), 0, t.said.len(), '\n')
+        if nl < t.said.len() {
+            let line = text_of(t.said.view_range(0, nl))
+            t.said.consume(nl + 1)
+            return line
+        }
+        let n = t.child.read_stdout_within(mut t.said, 10 * NS_PER_S) catch { e => fail flaw_io("no answer from bproxy mcp", e) }
+        if n == 0 { fail Flaw { why: "bproxy mcp ended early" } }
+    }
+    ""
+}
+
+pub fn Talk.ask(mut t: Talk, line: str) -> str fails { Flaw } { t.tell(line)?; t.hear()? }
+
+pub fn Talk.kill(move t: Talk) needs { std.sys.Process } {
+    let Talk { child, said: _ } = move t
+    std.sys.IoChild.abort(move child)
+}
+
+/// Ends the input, or sends a signal, and answers how the wiretap ended.
+pub fn Talk.end(move t: Talk, signal: Option<i32>) -> std.sys.Exit needs { std.sys.Process } fails { Flaw } {
+    let Talk { child, said: _ } = move t
+    if signal is .Some(s) { tolerate(try std.sys.Process.kill(child.pid().to_u64(), s)) } else { child.close_stdin() }
+    let ended = child.wait_within(12 * NS_PER_S) catch { std.sys.IoError { .. } => .None }
+    std.sys.IoChild.abort(move child)
+    let .Some(e) = ended else { fail Flaw { why: "bproxy mcp did not end" } }
+    e
+}
+
+pub fn call(id: u64, tool: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool)},\"arguments\":$args}}"
+}
+
+pub const GREETING: str = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"lab\",\"version\":\"1\"}}}"
+pub const READY: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+
+/// The same messages, one per line or behind `Content-Length` heads.
+pub fn script(messages: Vec<str>, framed: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for m in messages { out.push_bytes(frame_message(m, framed).view_of()) }
+    out
+}
+
+pub fn times_in(text: str, needle: str) -> u64 { text.split(needle).len() - 1 }
+

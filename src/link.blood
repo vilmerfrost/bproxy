@@ -1,0 +1,267 @@
+namespace bproxy
+
+// The connection to the upstream, plain or TLS, and the readiness queue one client connection waits on.
+
+const CLIENT: u64 = 1
+const UPSTREAM: u64 = 2
+const CONNECT_NS: u64 = 10_000_000_000
+
+pub struct NetFail { pub why: str }
+
+priv fn net_fail(what: str, e: std.sys.IoError) -> NetFail { NetFail { why: "$what: ${std.sys.IoKind.message(e.kind)}" } }
+
+/// Which side has something to read.
+@derive(Copy)
+pub struct Ready { pub client: bool = false, pub upstream: bool = false }
+
+pub struct Watch {
+    priv poller: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv client: i32,
+    priv client_on: bool = false,
+}
+
+pub fn Watch.open(client: std.os.Fd) -> Watch needs { std.sys.Poll } fails { std.sys.IoError } {
+    let w = Watch { poller: std.sys.Poll.open()?, events: Vec.with_capacity<std.sys.PollEvent>(8), client: client.borrow().raw_fd() }
+    w.listen_client(true)
+    w
+}
+
+/// Whether bytes from the client wake this queue. Off while a client sends ahead during an answer.
+pub fn Watch.listen_client(mut w: Watch, on: bool) needs { std.sys.Poll } {
+    if w.client_on == on { return }
+    let done = try {
+        if on { std.sys.Poll.register(mut w.poller, w.client, std.sys.Token { raw: CLIENT }, std.sys.Interest.of(.Readable))? }
+        else { std.sys.Poll.deregister(mut w.poller, w.client)? }
+    }
+    if done.is_ok() { w.client_on = on }
+}
+
+pub fn Watch.close(mut w: Watch) needs { std.sys.Poll } { tolerate(try std.sys.Poll.close(mut w.poller)) }
+
+/// Waits until a side is ready. Neither is after a timeout, or when the program is told to stop.
+pub fn Watch.wait(mut w: Watch, timeout_ns: u64) -> Ready needs { std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + timeout_ns
+    let r = Ready {}
+    while true {
+        let left = less(until, std.sys.Clock.now())
+        let n = std.sys.Poll.wait(mut w.poller, mut w.events, .Some(left)) catch { std.sys.IoError { .. } => return r }
+        for e in w.events {
+            if e.token.raw == CLIENT { r.client = true }
+            if e.token.raw == UPSTREAM { r.upstream = true }
+        }
+        if n > 0 || left == 0 { break }
+    }
+    r
+}
+
+pub enum Got { Moved, Blocked, Ended, Failed { why: str } }
+
+/// Open when one of the two is there. The descriptor does not block.
+pub struct Link { priv plain: Option<std.os.Fd> = .None, priv secure: Option<tls.io.Stream> = .None }
+
+pub fn Link.is_open(l: Link) -> bool { l.plain.is_some() || l.secure.is_some() }
+
+priv fn Link.raw(l: Link) -> i32 {
+    if l.plain is .Some(fd) { return fd.borrow().raw_fd() }
+    if l.secure is .Some(s) { return s.borrow_fd().raw_fd() }
+    -1
+}
+
+pub fn Link.close(mut l: Link, mut w: Watch) needs { std.sys.Net, std.sys.Poll } {
+    if !l.is_open() { return }
+    tolerate(try std.sys.Poll.deregister(mut w.poller, l.raw()))
+    let plain = move l.plain
+    l.plain = .None
+    let secure = move l.secure
+    l.secure = .None
+    match move plain { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () }
+    match move secure { .Some(s) => tls.io.Stream.close(move s), .None => () }
+}
+
+
+priv fn addresses(o: Origin) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { NetFail } {
+    if (try std.sys.SocketAddr.parse_ip(o.host, o.port)) is .Ok(a) { return [a] }
+    try { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(o.host)?, o.port)? } catch {
+        std.Malformed { .. } => fail NetFail { why: "the upstream host has no usable address" },
+        _ => fail NetFail { why: "cannot resolve the upstream host" },
+    }
+}
+
+/// Dials the upstream and, for `https`, shakes hands. `l` has to be closed.
+pub fn Link.open(mut l: Link, mut w: Watch, o: Origin, client: Option<tls.Client>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { NetFail }
+{
+    let all = addresses(o)?
+    let last = NetFail { why: "the upstream host has no address" }
+    for i in 0..all.len() {
+        // A dead address may cost three seconds, but not if it is the only one left.
+        let wait: i64 = if i + 1 < all.len() { 3 } else { 10 }
+        let dialed = try std.sys.Net.connect(all[i], .Some(std.os.Timespec { sec: wait, nsec: 0 }))
+        match move dialed {
+            .Err(e) => { last = net_fail("cannot reach the upstream", e) },
+            .Ok(fd) => {
+                l.adopt(mut w, move fd, client)?
+                return
+            },
+        }
+    }
+    fail last
+}
+
+priv fn Link.adopt(mut l: Link, mut w: Watch, move fd: std.os.Fd, client: Option<tls.Client>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetFail }
+{
+    let ready = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register(mut w.poller, fd.borrow().raw_fd(), std.sys.Token { raw: UPSTREAM }, std.sys.Interest.of(.Readable))?
+    }
+    if ready is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail net_fail("cannot use the upstream socket", e)
+    }
+    let .Some(c) = client else { l.put_plain(move fd); return }
+    let raw = fd.borrow().raw_fd()
+    let seed: [u8; 32] = [0u8; 32]
+    // Without real random bytes there is no secure connection, so there is none at all.
+    let drawn = try std.sys.Random.bytes(32)
+    let good = drawn is .Ok(b) && b.len() == 32
+    if drawn is .Ok(b) && good { for i in 0..32 { seed[i] = b[i] } }
+    if !good {
+        tolerate(try std.sys.Poll.deregister(mut w.poller, raw))
+        std.sys.Net.close_quiet(move fd)
+        fail NetFail { why: "no random bytes for TLS" }
+    }
+    let now = std.sys.Clock.now()
+    let hs = tls.io.Handshake.from_client(c, move fd, seed, std.sys.Clock.wall(), now / NS_PER_MS, CONNECT_NS / NS_PER_MS)
+    let shaken = shake(move hs, mut w, raw)
+    match move shaken {
+        .Ok(stream) => { l.put(move stream) },
+        .Err(why) => {
+            // The socket is closed already. This only clears the books of the poller.
+            tolerate(try std.sys.Poll.deregister(mut w.poller, raw))
+            fail NetFail { why }
+        },
+    }
+}
+
+priv fn shake(move hs: tls.io.Handshake, mut w: Watch, raw: i32) -> Result<tls.io.Stream, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    loop {
+        match try tls.io.Handshake.drive(move hs, std.sys.Clock.now() / NS_PER_MS) {
+            .Ok(.Open { stream }) => return .Ok(move stream),
+            .Ok(.Waiting { hs: next }) => {
+                hs = move next
+                w.await_io(raw, hs.wants_write(), 1_000_000_000)
+            },
+            .Err(e) => return .Err(match e {
+                .Timeout => "the TLS handshake took too long",
+                .Io => "the upstream hung up during the TLS handshake",
+                .Protocol => "TLS was refused: the certificate or the protocol does not fit",
+            }),
+        }
+    }
+}
+
+/// Waits for the upstream only, up to `timeout_ns`. Used while sending and shaking hands.
+priv fn Watch.await_io(mut w: Watch, raw: i32, write: bool, timeout_ns: u64) needs { std.sys.Poll } {
+    let had = w.client_on
+    w.listen_client(false)
+    let reads = std.sys.Interest.of(.Readable)
+    let token = std.sys.Token { raw: UPSTREAM }
+    if write { tolerate(try std.sys.Poll.modify(mut w.poller, raw, token, reads.with(.Writable))) }
+    tolerate(try std.sys.Poll.wait(mut w.poller, mut w.events, .Some(timeout_ns)))
+    if write { tolerate(try std.sys.Poll.modify(mut w.poller, raw, token, reads)) }
+    w.listen_client(had)
+}
+
+/// Sends `head` and `body` as one piece where the socket lets it.
+pub fn Link.send(mut l: Link, mut w: Watch, head: [u8], body: [u8], timeout_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetFail }
+{
+    let sent: u64 = 0
+    let total = head.len() + body.len()
+    let until = std.sys.Clock.now() + timeout_ns
+    while true {
+        let moved: u64 = 0
+        // TLS takes new bytes only after its earlier records are out.
+        if l.wants_write() && l.flush() is .Err(why) { fail NetFail { why: why.clone() } }
+        if !l.wants_write() {
+            if sent == total { return }
+            let a = if sent < head.len() { head[sent..] } else { head[0..0] }
+            let b = if sent > head.len() { body[sent - head.len()..] } else { body }
+            match l.push(a, b) { .Ok(n) => { moved = n }, .Err(why) => fail NetFail { why } }
+        }
+        sent += moved
+        if moved > 0 { continue }
+        if std.sys.Clock.now() >= until { fail NetFail { why: "the upstream does not take the request" } }
+        w.await_io(l.raw(), true, 1_000_000_000)
+    }
+}
+
+priv fn Link.put_plain(mut l: Link, move fd: std.os.Fd) needs { std.sys.Net } {
+    let old = move l.plain
+    l.plain = .Some(move fd)
+    match move old { .Some(o) => std.sys.Net.close_quiet(move o), .None => () }
+}
+
+/// Puts the TLS stream back after an operation that had to own it.
+priv fn Link.put(mut l: Link, move s: tls.io.Stream) needs { std.sys.Net } {
+    let old = move l.secure
+    l.secure = .Some(move s)
+    match move old { .Some(o) => tls.io.Stream.close(move o), .None => () }
+}
+
+priv fn Link.wants_write(l: Link) -> bool { if l.secure is .Some(s) { s.wants_write() } else { false } }
+
+/// One attempt to send. `0` means that the socket is full.
+priv fn Link.push(mut l: Link, a: [u8], b: [u8]) -> Result<u64, str> needs { std.sys.Net } {
+    if l.plain is .Some(fd) {
+        return match try std.sys.Net.send_vectored2(fd, a, b) {
+            .Ok(n) => .Ok(n),
+            .Err(e) => if e.kind is .WouldBlock { .Ok(0) } else { .Err(net_fail("the upstream hung up", e).why) },
+        }
+    }
+    let taken = move l.secure
+    l.secure = .None
+    let .Some(s) = move taken else { return .Err("the upstream is not connected") }
+    let (next, flow) = tls.io.Stream.write_pair(move s, a, b)
+    l.put(move next)
+    match flow {
+        .Moved { n } => .Ok(n),
+        .Blocked => .Ok(0),
+        .Ended | .Failed { .. } => .Err("the upstream hung up"),
+    }
+}
+
+priv fn Link.flush(mut l: Link) -> Result<u64, str> needs { std.sys.Net } {
+    let taken = move l.secure
+    l.secure = .None
+    let .Some(s) = move taken else { return .Ok(0) }
+    let flushed = s.flush()
+    l.put(move s)
+    match flushed { .Done | .Pending => .Ok(0), .Failed { .. } => .Err("the upstream hung up") }
+}
+
+/// Reads what is there onto the end of `into`.
+pub fn Link.recv(mut l: Link, mut into: std.bytes.Bytes) -> Got needs { std.sys.Net } {
+    if l.plain is .Some(fd) {
+        return match try std.sys.Net.recv_upto(fd, mut into, 65_536) {
+            .Ok(0) => .Ended,
+            .Ok(_) => .Moved,
+            .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Failed { why: net_fail("the upstream broke off", e).why } },
+        }
+    }
+    let taken = move l.secure
+    l.secure = .None
+    let .Some(s) = move taken else { return .Ended }
+    let (next, flow) = tls.io.Stream.read(move s, mut into)
+    l.put(move next)
+    match flow {
+        .Moved { .. } => .Moved,
+        .Blocked => .Blocked,
+        .Ended => .Ended,
+        .Failed { .. } => .Failed { why: "the upstream broke off the TLS connection" },
+    }
+}

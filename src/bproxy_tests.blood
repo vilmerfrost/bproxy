@@ -1,0 +1,269 @@
+namespace bproxy
+
+// Fast tests of single parts. `bproxy torture-check` runs the whole program.
+
+priv fn head(text: str) -> Head fails { BadHead } { parse_request("$text\r\n\r\n")? }
+priv fn is_refused(text: str) -> bool { (try request_framing(try { head(text)? } catch { BadHead { .. } => return true })).is_err() }
+priv fn bytes_of(b: std.bytes.Bytes) -> str { text_of(b.view_of()) }
+priv fn cleaned(text: str, events: bool) -> str { if clean_body(text, events) is .Some(c) { bytes_of(c.out) } else { "withheld" } }
+
+test "origins are read and refused" {
+    let o = parse_origin("https://api.example.com/base/")?
+    assert o.secure && o.host == "api.example.com" && o.port == 443 && o.base == "/base" && o.authority() == "api.example.com"
+    let v6 = parse_origin("http://[::1]:8080")?
+    assert v6.host == "::1" && v6.port == 8080 && v6.authority() == "[::1]:8080"
+    for url in ["example.com", "ftp://x", "http://", "http://u:p@x", "http://x:0", "http://x:70000", "http://x:a", "http://x/?q=1", "http://x/#f", "http://x y"] {
+        assert (try parse_origin(url)).is_err()
+    }
+}
+
+test "request heads: what is read and what is refused" {
+    let h = head("POST /v1/a?b=c HTTP/1.1\r\nHost: x\r\nX-Two:  a b \t\r\nConnection: Keep-Alive, X-Hop")?
+    assert h.method == "POST" && h.target == "/v1/a?b=c" && !h.old
+    assert h.get("x-two") == Option.Some("a b") && h.get("none") is .None
+    assert h.lists("connection", "x-hop") && !h.lists("connection", "close")
+    for bad in ["GET / HTTP/2.0", "GET /", "GET http://x/ HTTP/1.1", " / HTTP/1.1", "GET  / HTTP/1.1", "GET /\u{e5} HTTP/1.1",
+        "GET / HTTP/1.1\r\nno colon", "GET / HTTP/1.1\r\nA : b", "GET / HTTP/1.1\r\nA: b\r\n folded: c", "GET / HTTP/1.1\r\n: b"] {
+        assert (try head(bad)).is_err()
+    }
+    assert parse_response("HTTP/1.1 200\r\n\r\n")?.status == 200
+    assert parse_response("HTTP/1.0 404 Not Found\r\n\r\n")?.reason == "Not Found"
+    for bad in ["HTTP/2 200\r\n\r\n", "HTTP/1.1 2x0 A\r\n\r\n", "ICY 200 OK\r\n\r\n", "\r\n\r\n"] { assert (try parse_response(bad)).is_err() }
+    assert head_end("a\r\n\r", 0) is .None && head_end("a\r\n\r\nb", 4) == Option.Some(5)
+}
+
+test "one body has one length" {
+    assert request_framing(head("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5")?)? == Framing.Length { n: 5 }
+    assert request_framing(head("POST / HTTP/1.1\r\nTransfer-Encoding: Chunked")?)? == Framing.Chunked
+    for text in ["Content-Length: 5\r\nContent-Length: 6", "Content-Length: -1", "Content-Length: 5, 5", "Content-Length: 1\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: gzip, chunked", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "Content-Length: 99999999999999999999"] {
+        assert is_refused("POST / HTTP/1.1\r\n$text")
+    }
+    let r = parse_response("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")?
+    assert response_framing(r, "HEAD")? == Framing.Empty && response_framing(r, "GET")? == Framing.Length { n: 9 }
+    assert response_framing(parse_response("HTTP/1.1 200 OK\r\n\r\n")?, "GET")? == Framing.UntilClose
+}
+
+test "chunks may be cut anywhere" {
+    let wire = "5\r\nhello\r\nA;x=y\r\n 123456789\r\n0\r\nT: x\r\n\r\nNEXT"
+    for step in 1..wire.len() + 1 {
+        let b = Body.new(.Chunked)
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < wire.len() && !b.done {
+            let used = b.feed(wire[at..std.num.min(at + step, wire.len())], mut out)
+            at += used
+            if used == 0 { break }
+        }
+        assert b.done && !b.broken && bytes_of(out) == "hello 123456789"
+        assert wire[at..] == "NEXT"
+    }
+    for bad in ["x\r\n", "5\nhello", "5\r\nhelloXX\r\n", "\r\n", "fffffffffffffffff\r\n", "-1\r\n"] {
+        let b = Body.new(.Chunked)
+        let out = std.bytes.Bytes.new()
+        let _ = b.feed(bad, mut out)
+        assert b.broken
+    }
+}
+
+test "tokens are found by their shape, words are left alone" {
+    for (dirty, clean) in [
+        ("a sk-ant-api03-abcdefgh b", "a [REDACTED] b"), ("x\\nsk-abcdefgh12", "x\\n[REDACTED]"), ("(ghp_abcdefghij)", "([REDACTED])"),
+        ("Bearer abcdef123456", "Bearer [REDACTED]"), ("bearer tokens are safe", "bearer tokens are safe"), ("task-force risk-averse-person", "task-force risk-averse-person"),
+        ("disk-abcdefghijkl", "disk-abcdefghijkl"), ("AKIAABCDEFGHIJKLMNOP", "[REDACTED]"), ("gho_", "gho_"),
+    ] {
+        let out = std.bytes.Bytes.new()
+        let _ = scrub_known(dirty, mut out)
+        assert bytes_of(out) == clean
+    }
+}
+
+test "a cleaned document is still a document" {
+    let doc = "{ \"password\" : \"p\", \"n\":1.50, \"list\":[\"ghp_abcdefghij\", \"ok \\u00e5\"], \"max_tokens\": 5, \"q\":\"say \\\"sk-ant-abcdefgh\\\"\" }"
+    let out = cleaned(doc, false)
+    assert out == "{ \"password\" : \"[REDACTED]\", \"n\":1.50, \"list\":[\"[REDACTED]\", \"ok \\u00e5\"], \"max_tokens\": 5, \"q\":\"say \\\"[REDACTED]\\\"\" }"
+    let plain = "{\"a\" : [ 1 , \"b\\/c\" ],\"usage\":{\"input_tokens\":3}}"
+    assert cleaned(plain, false) == plain
+    let events = "event: a\r\ndata: {\"text\":\"ghp_abcdefghij\"}\r\n\r\n: note\ndata: [DONE]\n\n"
+    assert cleaned(events, true) == "event: a\r\ndata: {\"text\":\"[REDACTED]\"}\r\n\r\n: note\ndata: [DONE]\n\n"
+    // No single event shows this one.
+    assert cleaned("data: {\"text\":\"sk-ant-a\"}\n\ndata: {\"text\":\"pi03-xyzxyz\"}\n\n", true) == "withheld"
+}
+
+test "header values stay out of the log if their name says so" {
+    for name in ["Authorization", "x-api-key", "API-KEY", "Cookie", "Set-Cookie", "x-goog-api-key", "Proxy-Authorization", "x-amz-security-token"] { assert is_secret_header(name) }
+    for name in ["content-type", "retry-after", "anthropic-ratelimit-tokens-remaining", "x-ratelimit-reset-tokens", "date"] { assert !is_secret_header(name) }
+}
+
+test "usage of every dialect" {
+    for (body, want) in [
+        ("{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":2,\"output_tokens\":3}}", 20u64),
+        ("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":5}}}", 13u64),
+        ("{\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":5}}}}", 13u64),
+        ("{\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":3,\"cachedContentTokenCount\":5}}", 13u64),
+        ("{\"usage\":null}", 0u64), ("[]", 0u64), ("{\"usage\":{\"input_tokens\":1e99,\"output_tokens\":\"3\"}}", 0u64), ("not json", 0u64),
+    ] {
+        let r = Reader.new(false, 1000)
+        r.feed(body, 5)
+        r.end(9)
+        assert r.tokens.total() == want
+        assert want == 0 || (r.tokens.input == 10 && r.tokens.output == 3 && r.tokens.cached == 5)
+        assert bytes_of(r.kept) == body
+    }
+}
+
+test "the first token is not the greeting, and events may be cut anywhere" {
+    let text = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\r\n\r\ndata: {\"type\":\"ping\"}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"a\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}"
+    let first = std.bytes.find(text, 0, text.len(), "\"a\"")
+    for step in 1..60 {
+        let r = Reader.new(true, 10)
+        let at: u64 = 0
+        while at < text.len() { let end = std.num.min(at + step, text.len()); r.feed(text[at..end], at + 1); at = end }
+        r.end(text.len())
+        assert r.tokens.input == 7 && r.tokens.output == 9 && r.model == "m"
+        assert r.first_token_ns + step > first && r.over && r.kept.is_empty()
+    }
+}
+
+test "the breaker counts within its window" {
+    let b = Breaker.new(3, 100)
+    for t in [1u64, 2, 3] { assert !b.is_open("p", t); b.note("p", t) }
+    assert b.is_open("p", 4) && !b.is_open("q", 4) && !b.is_open("", 4)
+    assert b.count("p", 102) == 1 && !b.is_open("p", 102)
+    b.forget("p")
+    assert !b.is_open("p", 4)
+    let off = Breaker.new(0, 100)
+    for t in 0..50 { off.note("p", t) }
+    assert !off.is_open("p", 50)
+}
+
+test "a tool round has the same fingerprint however long the history is" {
+    let turn = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hm\"},{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"ls\",\"input\":{\"p\":1}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"none\"}]}"
+    let start = "{\"role\":\"user\",\"content\":\"go\"}"
+    let one = read_request(" {\"model\":\"m\",\"messages\":[$start,$turn]}")
+    let two = read_request("{\"messages\":[$start , $turn,$turn],\"model\":\"m\"}")
+    assert one.model == "m" && one.tool == "ls" && !one.tool_print.is_empty() && one.tool_print == two.tool_print
+    assert read_request("{\"messages\":[{\"role\":\"user\",\"content\":\"other\"},$turn]}").tool_print != one.tool_print
+    assert read_request("{\"messages\":[$start,$turn,$start]}").tool_print.is_empty()
+    let chat = read_request("{\"messages\":[$start,{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"none\"}]}")
+    assert chat.tool == "ls" && !chat.tool_print.is_empty()
+    let items = read_request("{\"input\":[$start,{\"type\":\"function_call\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"output\":\"none\"}]}")
+    assert items.tool == "ls" && !items.tool_print.is_empty()
+    for odd in ["", "[]", "{\"messages\":5}", "{\"messages\":[1,null,[]]}", "{\"messages\":[", "{\"input\":\"text\"}"] { assert read_request(odd).tool_print.is_empty() }
+}
+
+test "resets in every notation" {
+    let now: i64 = 2_000_000_000_000_000_000
+    assert reset_ns("6m0s", now) - now == 360_000_000_000
+    assert reset_ns("20ms", now) - now == 20_000_000
+    assert reset_ns("1h2m3.5s", now) - now == 3_723_500_000_000
+    assert reset_ns("30", now) - now == 30_000_000_000
+    assert reset_ns("1900000000", now) == 1_900_000_000_000_000_000
+    assert reset_ns("2033-05-18T03:33:20Z", now) == now
+    for odd in ["", "soon", "-5", "5 parsecs", "1e400", "nan"] { assert reset_ns(odd, now) == 0 }
+}
+
+test "the tightest limit decides, and a reset gives the room back" {
+    let now: i64 = 2_000_000_000_000_000_000
+    let q = Quota.new("")
+    q.note("claude", 200, [
+        Header { name: "Anthropic-RateLimit-Requests-Limit", value: "100" }, Header { name: "anthropic-ratelimit-requests-remaining", value: "90" },
+        Header { name: "anthropic-ratelimit-requests-reset", value: "2033-05-18T03:33:30Z" },
+        Header { name: "anthropic-ratelimit-unified-7d-utilization", value: "0.42" }, Header { name: "anthropic-ratelimit-unified-7d-reset", value: "2000600000" },
+    ], 1000, now)
+    let s = q.snapshot(now)
+    assert s.headroom_pct == Option.Some(58.0) && s.accounts[0].windows.len() == 2 && s.accounts[0].windows[1].kind == "week"
+    assert s.accounts[0].id == "claude" && s.burn_tokens_per_min == 1000.0 && s.recent_429 == 0
+    q.note("claude", 429, [Header { name: "retry-after", value: "20" }], 0, now)
+    assert q.snapshot(now).headroom_pct == Option.Some(0.0) && q.snapshot(now).recent_429 == 1
+    let later = q.snapshot(now + 30_000_000_000)
+    assert later.headroom_pct == Option.Some(58.0) && later.accounts[0].windows[0].used_percent == 0.0
+    let fresh_one = Quota.new("me")
+    let none = fresh_one.snapshot(now)
+    assert none.headroom_pct is .None && none.accounts[0].status == "no_reading" && none.accounts[0].id == "me"
+}
+
+test "messages are cut out of a stream with every byte" {
+    let text = "{\"a\":1}\r\n\n  \n[2]\nlast"
+    for step in 1..text.len() + 1 {
+        let s = Splitter.new(100)
+        let raw = std.bytes.Bytes.new()
+        let found: Vec<str> = []
+        let at: u64 = 0
+        while at < text.len() {
+            let end = std.num.min(at + step, text.len())
+            s.buf.push_str(text[at..end])
+            at = end
+            while s.take(at == text.len()) is .Some(p) { raw.push_bytes(p.raw.view_of()); if p.to > p.from { found.push(text_of(p.json()).trim().clone()) } }
+        }
+        assert bytes_of(raw) == text && found == ["{\"a\":1}", "[2]", "last"]
+    }
+    let framed = Splitter.new(100)
+    framed.buf.push_str("content-length: 7\r\nX: y\r\n\r\n{\"a\":1}Content-Length: 2\r\n\r\n{}")
+    let first = framed.next() ?? Piece { raw: std.bytes.Bytes.new() }
+    assert text_of(first.json()) == "{\"a\":1}" && framed.framed && framed.next().is_some() && framed.next() is .None
+    // Too large to look at, but not to pass on.
+    let small = Splitter.new(4)
+    small.buf.push_str("123456789\n{}\n")
+    let big = small.next() ?? Piece { raw: std.bytes.Bytes.new() }
+    assert big.to == 10 - 1 || big.huge
+}
+
+test "what an MCP message is about" {
+    let r = read_rpc("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"ls\",\"_meta\":{\"t\":1},\"arguments\":{}}}") ?? Rpc {}
+    let again = read_rpc("{\"id\":5,\"params\":{\"name\":\"ls\",\"_meta\":{\"t\":2},\"arguments\":{}},\"method\":\"tools/call\"}") ?? Rpc {}
+    assert r.id == "\"a\"" && r.tool == "ls" && !r.is_answer && r.print == again.print && !r.print.is_empty()
+    let bad = read_rpc("{\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"why\"}],\"isError\":true}}") ?? Rpc {}
+    assert bad.is_answer && bad.error == "why"
+    assert (read_rpc("{\"id\":1,\"error\":{\"code\":-1,\"message\":\"m\"}}") ?? Rpc {}).error == "-1 m"
+    assert read_rpc("{\"id\":") is .None && read_rpc("") is .None
+    assert (read_rpc("[{\"id\":1}]") ?? Rpc {}).method == "batch"
+}
+
+test "an answer gets the id of its question and nothing else" {
+    assert bytes_of(with_id("{ \"result\" : {\"id\":1}, \"id\" : \"old\" , \"x\":2}", "77")) == "{ \"result\" : {\"id\":1}, \"id\" : 77 , \"x\":2}"
+    assert bytes_of(with_id("{\"x\":2}", "77")) == "{\"x\":2}"
+    assert bytes_of(with_id("oops", "77")) == "oops"
+    assert element_places("[1, {\"a\":[2]} ,\"]\"]", 0)? == [1u64, 4, 15]
+}
+
+test "a cassette answers in the order of the recording" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("tape.jsonl")?
+        let text = std.bytes.Bytes.new()
+        for i in 0..3 {
+            let x = Exchange { method: "POST", target: "/v1/x?key=sk-ant-abcdefgh", status: 200, kept: std.bytes.Bytes.from_vec(std.bytes.of_str("answer $i")), tripped: i == 1 }
+            text.push_bytes(record_line(web_record(move x, false)).view_of())
+        }
+        text.push_str("{\"half\":")
+        std.sys.Fs.write_atomic(path, text.view_of())?
+        let c = Cassette.load(path, "http")?
+        let key = cassette_key("POST", "/v1/x?key=sk-ant-otherkey1", "")
+        let said: Vec<str> = []
+        for _ in 0..3 { if c.play(key) is .Some(at) && taken_body(c.takes[at]) is .Ok(b) { said.push(text_of(b)) } }
+        assert said == ["answer 0", "answer 2", "answer 2"]
+        assert c.play("none") is .None
+        assert (try Cassette.load(path, "mcp")).is_err()
+        assert stats_of(path)?.bad_lines == 1
+    }
+}
+
+test "arguments: values, flags, repeats and what is refused" {
+    let a = Args.parse(["log", "--limit", "5", "--json", "--", "cmd", "--limit"], ["--limit"], ["--json"])?
+    assert a.places == ["log"] && a.rest == ["cmd", "--limit"] && a.has("--json") && a.number("--limit", 1, 0, 9)? == 5
+    assert Args.parse(["--limit=7"], ["--limit"], [])?.text("--limit") == "7"
+    assert (try Args.parse(["--limit"], ["--limit"], [])).is_err() && (try Args.parse(["--other"], ["--limit"], [])).is_err()
+    assert (try Args.parse(["--limit", "1", "--limit", "2"], ["--limit"], [])).is_err() && (try Args.parse(["--json=1"], [], ["--json"])).is_err()
+    assert (try a.number("--limit", 1, 6, 9)).is_err()
+}
+
+test "percentiles, and a terminal that stays in one piece" {
+    let xs: Vec<f64> = [3.0, 1.0, 2.0]
+    sort_numbers(mut xs)
+    assert percentile(xs, 50) == 2.0 && percentile(xs, 95) == 3.0 && percentile([], 50) == 0.0
+    let r = Record { kind: "http", method: "GET", target: "/a\u{1b}[31m?q=1", error: "x\ny" }
+    let line = line_text(line_of(1, r))
+    assert !line.contains("\u{1b}") && !line.contains("\n") && !line.contains("q=1")
+}

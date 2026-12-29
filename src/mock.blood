@@ -1,0 +1,92 @@
+namespace bproxy
+
+// `bproxy mock-mcp`: the MCP server of the torture suite. It is scripted, answers in an odd but legal layout, and
+// counts what reaches it. It is no part of the product and the help does not list it.
+
+priv struct Mock { tally: str = "", exit: u8 = 0, framed: bool = false, calls: u64 = 0 }
+
+priv fn Mock.send(m: Mock, json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(frame_message(json, m.framed).view_of())?
+}
+
+priv fn Mock.result(m: Mock, id: str, result: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Blanks where nobody expects them: a proxy that rewrites messages gives itself away.
+    m.send("{ \"jsonrpc\":\"2.0\" ,\"result\": $result,  \"id\" :$id }")?
+}
+
+priv fn said(text: str, bad: bool) -> str { "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$bad}" }
+
+/// Writes down that a message arrived.
+priv fn Mock.count(m: Mock, what: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if m.tally.is_empty() { return }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(m.tally), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$what\n")?
+}
+
+/// Starts a program that would outlive everybody and answers its process id.
+priv fn orphan() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sleep")
+    cmd.args.push("300")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid.to_u64(),
+        .Err(e) => { let std.sys.IoDetachError { child: left, error } = move e; std.sys.IoChild.abort(move left); fail error },
+    }
+}
+
+/// `false` ends the server at once.
+priv fn Mock.call(mut m: Mock, r: Rpc, json: [u8]) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    m.calls += 1
+    match r.tool {
+        "echo" => m.result(r.id, said(text_of(json), false))?,
+        "count" => m.result(r.id, said("call ${m.calls}", false))?,
+        "fail" => m.result(r.id, said("no such file", true))?,
+        "boom" => m.send("{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"error\":{\"code\":-32000,\"message\":\"it broke\"}}")?,
+        "big" => {
+            let text = std.bytes.Bytes.with_capacity(3_000_000)
+            for _ in 0..3_000_000 { text.push_byte('b') }
+            m.result(r.id, said(text.into_str_lossy(), false))?
+        },
+        "progress" => {
+            m.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}")?
+            m.result(r.id, said("done", false))?
+        },
+        "leak" => m.result(r.id, said("the key is ghp_mcpanswerSECRETaaaaaaaaaaaaaaaaaaa1", false))?,
+        "slow" => { std.time.sleep(std.time.millis(80)); m.result(r.id, said("slept", false))? },
+        "ask" => m.send("{\"jsonrpc\":\"2.0\",\"id\":\"from-server\",\"method\":\"roots/list\"}")?,
+        "orphan" => { let pid = orphan()?; m.result(r.id, said("$pid", false))? },
+        "die" => return false,
+        // `quiet` never answers.
+        _ => {},
+    }
+    true
+}
+
+pub fn mock_mcp(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Trouble } {
+    let a = Args.parse(raw, ["--tally", "--exit"], [])?
+    let m = Mock { tally: a.text("--tally"), exit: a.number("--exit", 0, 0, 100)?.to_u8() }
+    let s = Splitter.new(268_435_456)
+    try {
+        let going = true
+        while going {
+            going = std.sys.Stdio.read_in(mut s.buf)? > 0
+            while s.take(!going) is .Some(p) {
+                if p.to == p.from { continue }
+                let .Some(r) = read_rpc(p.json()) else { m.count("junk")?; continue }
+                m.framed = s.framed
+                m.count(if r.is_answer { "answer" } else if r.tool.is_empty() { r.method.clone() } else { r.tool.clone() })?
+                // The answer to `ask` finishes the call that asked.
+                if r.is_answer { m.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/heard\",\"params\":${text_of(p.json())}}")?; continue }
+                if r.id.is_empty() { continue }
+                match r.method {
+                    "initialize" => m.result(r.id, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1\"}}")?,
+                    "tools/list" => m.result(r.id, "{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}")?,
+                    "tools/call" => { if !m.call(r, p.json())? { return 9 } },
+                    _ => m.send("{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"error\":{\"code\":-32601,\"message\":\"no such method\"}}")?,
+                }
+            }
+        }
+    } catch { e => fail io_trouble("the mock server broke off", e) }
+    m.exit
+}

@@ -1,0 +1,205 @@
+namespace bproxy
+
+// The command line: help, options, exit status.
+
+const HELP: str = "bproxy 1.0.0: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
+
+  bproxy http --upstream URL [options]           local reverse proxy for an LLM API
+  bproxy mcp [options] -- COMMAND [ARGS...]      wiretap around an MCP stdio server
+  bproxy stats LOG [--json]                      latency, tokens, errors and loops of a log
+  bproxy inspect LOG [--limit N] [--errors-only] [--json]
+  bproxy doctor [--json]                         what this machine offers
+  bproxy torture-check [--all] [--only N] [--json]
+
+  bproxy COMMAND --help shows the options. BPROXY_OFF=1 turns the proxies off.
+Exit status: 0 done, 1 failed, 2 wrong usage, 78 turned off.
+"
+
+const HELP_HTTP: str = "bproxy http --upstream URL [options]
+
+  --listen ADDR         loopback address to listen on (default 127.0.0.1:8787, port 0 picks one)
+  --upstream URL        where requests go, such as https://api.anthropic.com
+  --log FILE            append one JSON line per exchange; also the cassette for --replay
+  --log-requests        keep request bodies in the log too, redacted
+  --quota-out FILE      write a schema 1 quota snapshot after each exchange (mode 0600)
+  --account ID          account name in the snapshot (default: the provider)
+  --provider NAME       provider name (default: from the host or the path)
+  --max-loops N         identical failing or tool-call requests before the breaker trips (default 6, 0 off)
+  --loop-window SECS    how long repeats are remembered (default 300)
+  --loop-status CODE    508 or 429 for a tripped request (default 508)
+  --replay FILE         answer from a cassette; nothing is sent anywhere
+  --max-body BYTES      largest request body (default 67108864)
+  --max-capture BYTES   largest answer kept in the log (default 16777216)
+  --timeout SECS        longest silence of the upstream (default 600)
+  --max-conns N         connections at the same time (default 128)
+"
+
+const HELP_MCP: str = "bproxy mcp [options] -- COMMAND [ARGS...]
+
+  --log FILE            append one JSON line per request, with its answer; also the cassette for --replay
+  --max-loops N         identical failing calls before the breaker trips (default 6, 0 off)
+  --loop-window SECS    how long failures are remembered (default 300)
+  --replay FILE         answer from a cassette; no server is started
+  --max-capture BYTES   largest message looked at (default 16777216); larger ones pass unread
+"
+
+const HELP_STATS: str = "bproxy stats LOG [--json]\n"
+const HELP_INSPECT: str = "bproxy inspect LOG [--limit N] [--errors-only] [--json]\n\n  --limit N        the last N records (default 20)\n  --errors-only    failed calls and tripped loops only\n"
+const HELP_DOCTOR: str = "bproxy doctor [--json]\n"
+const HELP_TORTURE: str = "bproxy torture-check [--all] [--only N] [--json]\n\nRuns this program against real sockets and processes on this machine.\n"
+
+/// Whether help was asked for. What follows `--` belongs to the wrapped command.
+priv fn wants_help(raw: Vec<str>) -> bool {
+    for word in raw {
+        if word == "--" { return false }
+        if word == "--help" || word == "-h" { return true }
+    }
+    false
+}
+
+priv fn listen_address(text: str) -> std.sys.SocketAddr fails { Trouble } {
+    let full = if number_in(text).is_some() { "127.0.0.1:$text" } else if text.starts_with("localhost:") { "127.0.0.1${text[9..]}" } else { text.clone() }
+    let a = std.sys.SocketAddr.parse(full) catch { _ => fail usage_error("--listen needs an address such as 127.0.0.1:8787") }
+    let local = match a { .V4 { ip, .. } => ip.octets()[0] == 127, .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST }
+    if !local { fail usage_error("--listen takes loopback addresses only: this proxy passes API keys on in the clear") }
+    a
+}
+
+/// Two names for one file would let one writer destroy what the other needs.
+priv fn different_files(paths: Vec<str>) needs { std.sys.Fs } fails { Trouble } {
+    let seen: Vec<str> = []
+    for path in paths {
+        if path.is_empty() { continue }
+        let full = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+        if seen.contains(full) { fail usage_error("--log, --quota-out and --replay have to be different files") }
+        seen.push(full)
+    }
+}
+
+priv fn http_plan(a: Args) -> HttpPlan needs { std.sys.Fs } fails { Trouble } {
+    a.no_places()?
+    let upstream = a.text("--upstream")
+    let replay = a.text("--replay")
+    if upstream.is_empty() && replay.is_empty() { fail usage_error("bproxy http needs --upstream URL or --replay FILE") }
+    different_files([a.text("--log"), a.text("--quota-out"), replay])?
+    let status = a.number("--loop-status", 508, 1, 599)?
+    if status != 508 && status != 429 { fail usage_error("--loop-status is 508 or 429") }
+    let listen = a.text("--listen")
+    HttpPlan {
+        listen: listen_address(if listen.is_empty() { "127.0.0.1:8787" } else { listen })?,
+        origin: if upstream.is_empty() { .None } else { .Some(parse_origin(upstream)?) },
+        recorder: RecorderPlan { log: a.text("--log"), quota_out: a.text("--quota-out"), account: clean_text(a.text("--account")), requests: a.has("--log-requests") },
+        provider: clean_text(a.text("--provider")), max_loops: a.number("--max-loops", 6, 0, 1000)?,
+        window_ns: a.number("--loop-window", 300, 1, 86_400)? * NS_PER_S, loop_status: status,
+        max_body: a.number("--max-body", 67_108_864, 1, 1_073_741_824)?, capture: a.number("--max-capture", 16_777_216, 0, 268_435_456)?,
+        timeout_ns: a.number("--timeout", 600, 1, 86_400)? * NS_PER_S, max_conns: a.number("--max-conns", 128, 1, 200)?,
+    }
+}
+
+priv fn mcp_plan(a: Args) -> McpPlan needs { std.sys.Fs } fails { Trouble } {
+    if !a.places.is_empty() { fail usage_error("write the server command behind --") }
+    if a.rest.is_empty() && a.text("--replay").is_empty() { fail usage_error("bproxy mcp needs a server: bproxy mcp [options] -- COMMAND [ARGS...]") }
+    different_files([a.text("--log"), a.text("--replay")])?
+    McpPlan {
+        command: a.rest.clone(), recorder: RecorderPlan { log: a.text("--log") }, max_loops: a.number("--max-loops", 6, 0, 1000)?,
+        window_ns: a.number("--loop-window", 300, 1, 86_400)? * NS_PER_S, capture: a.number("--max-capture", 16_777_216, 0, 268_435_456)?,
+    }
+}
+
+priv fn open_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Trouble } {
+    try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { e => fail io_trouble("cannot watch for signals", e) }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { Trouble } {
+    // A reader such as `head` may have left. That is no failure.
+    let _ = try { std.sys.Stdio.write_out_or_broken_pipe(text)? } catch { e => fail io_trouble("cannot write", e) }
+}
+
+priv fn http_command(raw: Vec<str>, off: bool) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { Trouble }
+{
+    if off { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1"); return 78 }
+    let a = Args.parse(raw, [
+        "--listen", "--upstream", "--log", "--quota-out", "--account", "--provider", "--max-loops", "--loop-window", "--loop-status", "--replay",
+        "--max-body", "--max-capture", "--timeout", "--max-conns",
+    ], ["--log-requests"])?
+    if !a.rest.is_empty() { fail usage_error("bproxy http takes no command") }
+    let plan = http_plan(a)?
+    // Before the first other thread, so that none of them takes the signal.
+    let signals = open_signals()?
+    defer { tolerate(try std.sys.Signals.close(move signals)) }
+    run_http(plan, a.text("--replay"), signals)?
+    0
+}
+
+priv fn mcp_command(raw: Vec<str>, off: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc, PipeSys } fails { Trouble }
+{
+    let a = Args.parse(raw, ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], [])?
+    if off && a.rest.is_empty() { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1, and there is no command to run"); return 78 }
+    let plan = mcp_plan(a)?
+    if !off && !a.text("--replay").is_empty() { replay_mcp(plan, a.text("--replay"))?; return 0 }
+    let signals = open_signals()?
+    defer { tolerate(try std.sys.Signals.close(move signals)) }
+    if off { pass_through(plan.command, signals)? } else { run_mcp(plan, signals)? }
+}
+
+priv fn stats_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let a = Args.parse(raw, [], ["--json"])?
+    let s = stats_of(a.one_place("log")?)?
+    say(if a.has("--json") { "${std.json.encode(s)}\n" } else { stats_text(s) })?
+    0
+}
+
+priv fn inspect_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let a = Args.parse(raw, ["--limit"], ["--errors-only", "--json"])?
+    let lines = inspect(a.one_place("log")?, a.number("--limit", 20, 1, 100_000)?, a.has("--errors-only"))?
+    if a.has("--json") { say("${std.json.encode(lines)}\n")?; return 0 }
+    let out = ""
+    for l in lines { out.push("${line_text(l)}\n") }
+    say(out)?
+    0
+}
+
+priv fn doctor_command(raw: Vec<str>, off: bool) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let a = Args.parse(raw, [], ["--json"])?
+    a.no_places()?
+    let h = examine(off)
+    if a.has("--json") { say("${std.json.encode(h)}\n")? } else {
+        let out = "bproxy ${h.version}${if h.off { ", turned off by BPROXY_OFF=1" } else { "" }}\n"
+        for c in h.checks { out.push("${if c.ok { "ok  " } else { "FAIL" }} ${c.name}: ${c.detail}\n") }
+        say(out)?
+    }
+    if h.ok { 0 } else { 1 }
+}
+
+/// Runs one command and answers the exit status.
+pub fn run(raw: Vec<str>) -> u8
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals,
+        std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, PipeSys,
+    }
+{
+    let off = (std.sys.Env.var("BPROXY_OFF") ?? "") == "1"
+    let command = if raw.is_empty() { "--help" } else { raw[0].clone() }
+    let rest = if raw.is_empty() { [] } else { raw.slice(1, raw.len()) }
+    try {
+        let help = match command {
+            "http" => HELP_HTTP, "mcp" => HELP_MCP, "stats" => HELP_STATS, "inspect" => HELP_INSPECT, "doctor" => HELP_DOCTOR,
+            "torture-check" => HELP_TORTURE, _ => HELP,
+        }
+        if command == "--version" || command == "-V" || command == "version" { say("bproxy $VERSION\n")?; return 0 }
+        if command == "--help" || command == "-h" || command == "help" || wants_help(rest) { say(help)?; return 0 }
+        match command {
+            "http" => http_command(rest, off)?,
+            "mcp" => mcp_command(rest, off)?,
+            "stats" => stats_command(rest)?,
+            "inspect" => inspect_command(rest)?,
+            "doctor" => doctor_command(rest, off)?,
+            "torture-check" => torture_check(rest)?,
+            "mock-mcp" => mock_mcp(rest)?,
+            _ => fail usage_error("unknown command ${clip(command, 60)}; see bproxy --help"),
+        }
+    } catch { Trouble { why, exit } => { std.sys.Stdio.eprintln("bproxy: $why"); exit } }
+}

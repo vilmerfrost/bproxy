@@ -1,0 +1,18 @@
+namespace bproxy
+
+// The TLS side of an `https` upstream. One trust store is read at the start and shared by all connections.
+
+/// The root certificates of this system, once the host has a name that a certificate can hold.
+pub fn trust(host: str) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } fails { Trouble } {
+    let _ = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => fail usage_error("the upstream host is no name that a certificate can hold") }
+    let roots = try { tls.TrustStore.system()? } catch { _ => fail Trouble { why: "cannot read the root certificates of this system" } }
+    std.sync.Shared.new<tls.TrustStore>(move roots)
+}
+
+/// A client for one connection, or `None` for plain HTTP.
+pub fn Desk.tls_client(desk: Desk) -> Option<tls.Client> {
+    let .Some(roots) = desk.roots else { return .None }
+    let .Some(o) = desk.plan.origin else { return .None }
+    let name = tls.ServerName.parse(o.host) catch { tls.BadServerName { .. } => return .None }
+    .Some(tls.Client.from_shared(name, roots.share(), ["http/1.1"], []))
+}

@@ -1,0 +1,256 @@
+namespace bproxy
+
+// The recorder: one task that owns the log and the quota snapshot. The proxies hand it what they saw and go on
+// at once. Cleaning, hashing and disk writes never stand between a client and its answer.
+
+/// One line of a log. HTTP exchanges and MCP messages share the shape, so every report reads both.
+@derive(std.Json)
+pub struct Record {
+    pub v: u64 = 1,
+    /// `http` or `mcp`.
+    pub kind: str = "",
+    pub ts: str = "",
+    pub ts_ms: i64 = 0,
+    /// The HTTP method, or the JSON-RPC method.
+    pub method: str = "",
+    /// The request path, or the MCP tool.
+    pub target: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub tool: str = "",
+    /// The HTTP status. `0` when no answer came, and for MCP.
+    pub status: u64 = 0,
+    pub ok: bool = false,
+    pub error: str = "",
+    pub stream: bool = false,
+    pub ttft_ms: Option<f64> = .None,
+    pub elapsed_ms: f64 = 0.0,
+    /// Time bproxy itself added before the request went out and before the head of the answer did.
+    pub overhead_us: u64 = 0,
+    pub req_bytes: u64 = 0,
+    pub res_bytes: u64 = 0,
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub loop_tripped: bool = false,
+    pub replayed: bool = false,
+    /// `redacted` says that the kept texts differ from what went over the wire.
+    pub redacted: bool = false,
+    /// MCP: `exchange`, or `client` and `server` for messages nobody answers.
+    @std.Json(omit_empty) pub from: str = "",
+    /// SHA-256 of the request. A cassette finds its answer by it.
+    pub key: str = "",
+    pub ratelimit: Vec<Header> = [],
+    pub headers: Vec<Header> = [],
+    @std.Json(omit_empty) pub request: Option<str> = .None,
+    @std.Json(omit_empty) pub body: Option<str> = .None,
+    @std.Json(omit_empty) pub body_base64: Option<str> = .None,
+    /// Why there is no body to replay.
+    @std.Json(omit_empty) pub body_omitted: str = "",
+}
+
+/// A finished HTTP exchange, as the proxy saw it. Nothing in here has been cleaned yet.
+pub struct Exchange {
+    pub at_ns: i64 = 0,
+    pub method: str = "",
+    pub target: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub tool: str = "",
+    pub status: u64 = 0,
+    pub events: bool = false,
+    pub ttft_ns: u64 = 0,
+    pub elapsed_ns: u64 = 0,
+    pub request: Vec<u8> = [],
+    pub kept: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Why the body in `kept` is not the whole one.
+    pub omitted: str = "",
+    /// Time this process added before the request and before the head of the answer.
+    pub overhead_ns: u64 = 0,
+    pub res_bytes: u64 = 0,
+    pub headers: Vec<Header> = [],
+    pub tokens: Tokens = Tokens {},
+    pub error: str = "",
+    pub tripped: bool = false,
+    pub replayed: bool = false,
+}
+
+/// An MCP request with its answer, or a single message.
+pub struct RpcNote {
+    pub at_ns: i64 = 0,
+    pub from: str = "",
+    pub method: str = "",
+    pub tool: str = "",
+    pub request: Vec<u8> = [],
+    pub response: Vec<u8> = [],
+    pub req_bytes: u64 = 0,
+    pub res_bytes: u64 = 0,
+    pub elapsed_ns: u64 = 0,
+    pub error: str = "",
+    pub tripped: bool = false,
+    pub replayed: bool = false,
+    pub omitted: str = "",
+    pub overhead_ns: u64 = 0,
+}
+
+pub enum Note { Web(Exchange), Rpc(RpcNote) }
+
+pub struct RecorderPlan {
+    pub log: str = "",
+    pub quota_out: str = "",
+    pub account: str = "",
+    /// Keep the request bodies too, cleaned.
+    pub requests: bool = false,
+}
+
+pub fn RecorderPlan.is_idle(p: RecorderPlan) -> bool { p.log.is_empty() && p.quota_out.is_empty() }
+
+pub fn cassette_key(method: str, target: str, body: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update("$method ${clean_text(target)}\n")
+    h.update(body)
+    hex_of(h.finish())
+}
+
+/// Header names whose value never leaves this process.
+pub fn is_secret_header(name: str) -> bool {
+    let n = lower(name)
+    for word in ["authorization", "cookie", "api-key", "apikey", "token", "secret", "password", "credential", "signature", "session"] {
+        if n.contains(word) && !is_limit_header(n) { return true }
+    }
+    false
+}
+
+priv fn is_limit_header(name: str) -> bool {
+    name == "retry-after" || name.contains("ratelimit") || name.starts_with("x-codex-")
+}
+
+/// Numbers, times and short words, which is all a limit header ever holds.
+priv fn is_plain_value(v: str) -> bool {
+    if v.len() > 48 { return false }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != ':' && b != '-' && b != '+' && b != ' ' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn limit_headers(headers: Vec<Header>) -> Vec<Header> {
+    [Header { name: lower(h.name), value: clean_text(h.value) } for h in headers if is_limit_header(lower(h.name)) && is_plain_value(h.value)]
+}
+
+priv fn clean_headers(headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in headers {
+        let value = if is_secret_header(h.name) { MARK.clone() }
+            else if is_limit_header(lower(h.name)) && is_plain_value(h.value) { h.value.clone() }
+            else { clean_text(h.value) }
+        out.push(Header { name: clean_text(h.name), value })
+    }
+    out
+}
+
+/// Puts a cleaned body into its record, in the form that brings it back byte for byte.
+priv fn keep_body(mut r: Record, body: [u8], events: bool) {
+    if !std.bytes.is_valid_utf8(body) {
+        let out = std.bytes.Bytes.with_capacity(body.len())
+        if scrub_known(body, mut out) > 0 { r.redacted = true }
+        r.body_base64 = .Some(std.enc.base64_str(out.view_of(), .Standard))
+        return
+    }
+    let .Some(c) = clean_body(body, events) else {
+        r.body_omitted = "a secret was spread over several events"
+        r.redacted = true
+        return
+    }
+    if c.hits > 0 { r.redacted = true }
+    r.body = .Some(c.out.into_str_lossy())
+}
+
+priv fn clean_request(body: [u8], mut r: Record) -> Option<str> {
+    match clean_body(body, false) {
+        .Some(c) => { if c.hits > 0 { r.redacted = true }; .Some(c.out.into_str_lossy()) },
+        .None => { r.redacted = true; .None },
+    }
+}
+
+pub fn web_record(move x: Exchange, requests: bool) -> Record {
+    let r = Record {
+        kind: "http", ts: rfc3339(x.at_ns), ts_ms: x.at_ns / 1_000_000, method: clean_text(x.method), target: clean_text(x.target),
+        provider: x.provider.clone(), model: clean_text(x.model), tool: clean_text(x.tool), status: x.status,
+        ok: x.status >= 200 && x.status < 400 && x.error.is_empty(), error: clean_text(x.error), stream: x.events,
+        ttft_ms: if x.ttft_ns > 0 { .Some(ms_of(x.ttft_ns)) } else { .None }, elapsed_ms: ms_of(x.elapsed_ns), overhead_us: x.overhead_ns / 1000,
+        req_bytes: x.request.len(), res_bytes: x.res_bytes, input_tokens: x.tokens.input, output_tokens: x.tokens.output,
+        cached_tokens: x.tokens.cached, cache_write_tokens: x.tokens.cache_write, total_tokens: x.tokens.total(),
+        loop_tripped: x.tripped, replayed: x.replayed, key: cassette_key(x.method, x.target, x.request),
+        ratelimit: limit_headers(x.headers), headers: clean_headers(x.headers),
+    }
+    if requests && !x.request.is_empty() { r.request = clean_request(x.request, mut r) }
+    if !x.omitted.is_empty() { r.body_omitted = x.omitted.clone() } else { keep_body(mut r, x.kept.view_of(), x.events) }
+    r
+}
+
+pub fn rpc_record(move x: RpcNote) -> Record {
+    let r = Record {
+        kind: "mcp", ts: rfc3339(x.at_ns), ts_ms: x.at_ns / 1_000_000, method: clean_text(x.method), target: clean_text(x.tool),
+        tool: clean_text(x.tool), ok: x.error.is_empty(), error: clean_text(x.error), elapsed_ms: ms_of(x.elapsed_ns), overhead_us: x.overhead_ns / 1000,
+        req_bytes: x.req_bytes, res_bytes: x.res_bytes, loop_tripped: x.tripped, replayed: x.replayed, from: x.from.clone(),
+        key: if x.from == "exchange" { rpc_key(x.request) } else { "" }, body_omitted: x.omitted.clone(),
+    }
+    if !x.request.is_empty() { r.request = clean_request(x.request, mut r) }
+    if !x.response.is_empty() { keep_body(mut r, x.response, false) }
+    r
+}
+
+/// The line as it goes to the disk, newline included.
+pub fn record_line(r: Record) -> std.bytes.Bytes {
+    let line = std.json.encode(r)
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1)
+    let _ = scrub_known(line, mut out)
+    out.push_byte('\n')
+    out
+}
+
+pub fn open_log(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        // An older file may be open to others. What it gets from now on is private.
+        std.sys.set_file_mode(fd, 0o600)?
+        fd
+    } catch { e => fail io_trouble("cannot open the log", e) }
+}
+
+/// Writes notes until the channel is closed and empty. A disk that fails is reported once; the proxy goes on.
+pub fn run_recorder(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let quota = Quota.new(plan.account)
+    let told = false
+    while true {
+        let note = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let web = false
+        let record = match move note {
+            .Web(x) => {
+                web = !x.replayed && !x.tripped
+                if web { quota.note(x.provider, x.status, x.headers, x.tokens.total(), std.time.wall_ns()) }
+                web_record(move x, plan.requests)
+            },
+            .Rpc(x) => rpc_record(move x),
+        }
+        let failed: Option<std.sys.IoError> = try {
+            if log is .Some(fd) { std.sys.Fs.write_all(fd, record_line(record).view_of())? }
+            // With more notes waiting, the snapshot after them is as good.
+            if web && !plan.quota_out.is_empty() && inbox.len() == 0 {
+                write_private(plan.quota_out, "${std.json.encode(quota.snapshot(std.time.wall_ns()))}\n")?
+            }
+            .None
+        } catch { e => .Some(e) }
+        if failed is .Some(e) && !told {
+            told = true
+            std.sys.Stdio.eprintln("bproxy: ${io_trouble("the recorder cannot write", e).why}")
+        }
+    }
+}

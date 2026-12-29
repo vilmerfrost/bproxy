@@ -1,0 +1,482 @@
+namespace bproxy
+
+// `bproxy http`: one task per client connection, one upstream connection beside it. Bytes of an answer go out
+// before anybody reads them; a request goes out once it is whole, because the breaker has to see it first.
+
+/// A client that sends nothing for this long is gone.
+const IDLE_NS: u64 = 300_000_000_000
+/// How long a refused client may finish sending.
+const LINGER_NS: u64 = 2_000_000_000
+/// How long requests may finish after a stop signal.
+const DRAIN_NS: u64 = 2_000_000_000
+
+pub struct HttpPlan {
+    pub listen: std.sys.SocketAddr,
+    pub origin: Option<Origin> = .None,
+    pub recorder: RecorderPlan = RecorderPlan {},
+    pub provider: str = "",
+    pub max_loops: u64 = 6,
+    pub window_ns: u64 = 300_000_000_000,
+    pub loop_status: u64 = 508,
+    pub max_body: u64 = 67_108_864,
+    pub capture: u64 = 16_777_216,
+    pub timeout_ns: u64 = 600_000_000_000,
+    pub max_conns: u64 = 128,
+}
+
+/// What all connections share.
+pub struct Desk {
+    pub plan: HttpPlan,
+    /// The root certificates, for an `https` upstream.
+    pub roots: Option<std.sync.Shared<tls.TrustStore>>,
+    pub breaker: Mutex<Breaker>,
+    /// Empty unless `replaying`.
+    pub cassette: Mutex<Cassette>,
+    pub replaying: bool,
+    pub outbox: std.sync.Channel<Note>,
+    /// Requests that are being answered, and connections that are open.
+    pub busy: Atomic<u64>,
+    pub open: Atomic<u64>,
+}
+
+/// One client connection.
+pub struct Seat {
+    priv client: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+    priv link: Link,
+    priv watch: Watch,
+    priv tls: Option<tls.Client>,
+}
+
+/// A request that is complete.
+priv struct Request { head: Head, body: std.bytes.Bytes, ask: Ask, at_ns: i64, t0: u64, keep: bool }
+
+priv fn reason_of(status: u64) -> str {
+    match status {
+        400 => "Bad Request", 404 => "Not Found", 413 => "Content Too Large", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable",
+        504 => "Gateway Timeout", 508 => "Loop Detected", _ => "Error",
+    }
+}
+
+@derive(std.Json)
+priv struct ProblemText { @std.Json(rename: "type") kind: str, code: str, message: str }
+
+@derive(std.Json)
+priv struct Problem { @std.Json(rename: "type") kind: str = "error", error: ProblemText, bproxy: ProblemFacts }
+
+@derive(std.Json)
+pub struct ProblemFacts {
+    pub code: str, pub status: u64, pub tool: str = "", pub repeats: u64 = 0, pub window_s: u64 = 0, pub retry_after_s: u64 = 0,
+}
+
+priv fn Seat.say(mut s: Seat, d: [u8]) -> bool needs { std.sys.Net } { (try std.sys.Net.send(s.client, d)).is_ok() }
+
+/// An answer of our own, in the shape that the Anthropic and OpenAI clients read their errors in.
+priv fn Seat.refuse(mut s: Seat, facts: ProblemFacts, message: str, keep: bool) -> std.bytes.Bytes needs { std.sys.Net } {
+    let body = std.json.encode(Problem { error: ProblemText { kind: facts.code.clone(), code: facts.code.clone(), message: message.clone() }, bproxy: facts.clone() })
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+    out.push_str("HTTP/1.1 ${facts.status} ${reason_of(facts.status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    // The SDKs repeat 429 and 5xx on their own unless they are told not to.
+    out.push_str("x-should-retry: false\r\nx-bproxy: ${facts.code}\r\n")
+    if facts.retry_after_s > 0 { out.push_str("Retry-After: ${facts.retry_after_s}\r\n") }
+    out.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    out.push_str(body)
+    let _ = s.say(out.view_of())
+    std.bytes.Bytes.from_vec(std.bytes.of_str(body))
+}
+
+priv fn Seat.refuse_plain(mut s: Seat, status: u64, code: str, message: str) needs { std.sys.Net } {
+    let _ = s.refuse(ProblemFacts { code: code.clone(), status }, message, false)
+}
+
+/// Reads more from the client. `false` once it is gone.
+priv fn Seat.more(mut s: Seat, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.watch.listen_client(true)
+    let until = std.sys.Clock.now() + timeout_ns
+    while true {
+        let left = less(until, std.sys.Clock.now())
+        let r = s.watch.wait(left)
+        if r.client { break }
+        // An idle upstream that wakes us has hung up, or has nothing to say that anybody asked for.
+        if !r.upstream { return false }
+        s.link.close(mut s.watch)
+    }
+    (std.sys.Net.recv_upto(s.client, mut s.rx, 65_536) catch { std.sys.IoError { .. } => 0 }) > 0
+}
+
+/// Reads away what a refused client still sends, for two seconds at most. Closing a socket with unread bytes
+/// makes the system throw away the answer that is on its way.
+priv fn Seat.linger(mut s: Seat) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Net.shutdown_write(s.client)).is_err() { return }
+    let until = std.sys.Clock.now() + LINGER_NS
+    while std.sys.Clock.now() < until && s.more(less(until, std.sys.Clock.now())) { s.rx.clear() }
+}
+
+priv enum Heard { Gone, Refused, Whole(Request) }
+
+/// Reads one request, head and body.
+priv fn Seat.hear(mut s: Seat, plan: HttpPlan) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let looked: u64 = 0
+    let size: u64 = 0
+    while size == 0 {
+        if head_end(s.rx.view_of(), looked) is .Some(end) { size = end; break }
+        looked = s.rx.len()
+        if looked > MAX_HEAD { s.refuse_plain(431, "head_too_large", "the request head is larger than 64 KiB"); return .Refused }
+        if !s.more(IDLE_NS) { return .Gone }
+    }
+    if size > MAX_HEAD { s.refuse_plain(431, "head_too_large", "the request head is larger than 64 KiB"); return .Refused }
+    let framing: Framing = .Empty
+    let head = try {
+        let h = parse_request(s.rx.view_range(0, size))?
+        framing = request_framing(h)?
+        h
+    } catch { BadHead { why } => {
+        s.refuse_plain(400, "bad_request", "bproxy cannot read this request: $why")
+        return .Refused
+    } }
+    s.rx.consume(size)
+    if head.lists("connection", "upgrade") || head.method == "CONNECT" {
+        s.refuse_plain(501, "upgrade_unsupported", "bproxy speaks HTTP/1.1 only, without WebSockets or tunnels")
+        return .Refused
+    }
+    let too_large = "the request body is larger than ${plan.max_body} bytes (--max-body)"
+    if framing is .Length { n } && n > plan.max_body { s.refuse_plain(413, "body_too_large", too_large); return .Refused }
+    if framing != .Empty && head.lists("expect", "100-continue") && s.rx.is_empty() && !s.say("HTTP/1.1 100 Continue\r\n\r\n") { return .Gone }
+    let track = Body.new(framing)
+    let body = std.bytes.Bytes.new()
+    while !track.done {
+        let used = track.feed(s.rx.view_of(), mut body)
+        s.rx.consume(used)
+        if track.broken { s.refuse_plain(400, "bad_request", "the chunks of the request body are damaged"); return .Refused }
+        if body.len() > plan.max_body { s.refuse_plain(413, "body_too_large", too_large); return .Refused }
+        if !track.done && !s.more(IDLE_NS) { return .Gone }
+    }
+    let t0 = std.sys.Clock.now()
+    let keep = !head.old && !head.lists("connection", "close")
+    .Whole(Request { ask: read_request(body.view_of()), head, body, at_ns: std.time.wall_ns(), t0, keep })
+}
+
+/// The request head as the upstream gets it.
+priv fn forward_head(r: Request, o: Origin) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(r.head.raw.len() + 128)
+    out.push_str("${r.head.method} ${o.base}${r.head.target} HTTP/1.1\r\nHost: ${o.authority()}\r\n")
+    for i in 0..r.head.places.len() {
+        let name = r.head.name(i)
+        if is_hop(name) || r.head.lists("connection", lower(name)) { continue }
+        if same_word(name, "host") || same_word(name, "content-length") || same_word(name, "expect") || same_word(name, "accept-encoding") { continue }
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(r.head.value(i))
+        out.push_str("\r\n")
+    }
+    // A compressed answer would hide its token counts.
+    out.push_str("Accept-Encoding: identity\r\n")
+    let quiet = r.head.method == "GET" || r.head.method == "HEAD" || r.head.method == "OPTIONS" || r.head.method == "DELETE"
+    if r.body.len() > 0 || !quiet { out.push_str("Content-Length: ${r.body.len()}\r\n") }
+    out.push_str("Connection: keep-alive\r\n\r\n")
+    out
+}
+
+/// The answer head as the client gets it. `cut` means that the end of the connection ends the body.
+priv fn answer_head(h: Head, framing: Framing, plain: bool, keep: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(h.raw.len() + 64)
+    out.push_str("HTTP/1.1 ${h.status} ${h.reason}\r\n")
+    for i in 0..h.places.len() {
+        let name = h.name(i)
+        if is_hop(name) || h.lists("connection", lower(name)) { continue }
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(h.value(i))
+        out.push_str("\r\n")
+    }
+    if framing == .Chunked && !plain { out.push_str("Transfer-Encoding: chunked\r\n") }
+    out.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    out
+}
+
+priv struct Fault { status: u64, code: str, why: str, client_gone: bool = false }
+
+priv fn fault(status: u64, code: str, why: str) -> Fault { Fault { status, code: code.clone(), why: why.clone() } }
+
+/// Waits for the upstream and watches the client meanwhile: when it hangs up, nobody wants the answer.
+priv fn Seat.await_answer(mut s: Seat, timeout_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    while true {
+        let r = s.watch.wait(timeout_ns)
+        if r.client {
+            if (std.sys.Net.readable(s.client) catch { std.sys.IoError { .. } => 0 }) == 0 {
+                fail Fault { status: 499, code: "client_gone", why: "the client hung up", client_gone: true }
+            }
+            // The next request is here already. It waits its turn.
+            s.watch.listen_client(false)
+        }
+        if r.upstream { return }
+        if !r.client { fail fault(504, "upstream_timeout", "the upstream said nothing for ${timeout_ns / NS_PER_S} s") }
+    }
+}
+
+/// Sends the request and reads the answer up to its head. What follows the head is left in `rx`.
+priv fn Seat.ask(mut s: Seat, desk: Desk, o: Origin, r: Request, mut rx: std.bytes.Bytes, mut x: Exchange) -> Head
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { Fault }
+{
+    let head = forward_head(r, o)
+    let again = true
+    let dialing: u64 = 0
+    loop {
+        // A connection from an earlier request may have died since. That shows before anything is sent.
+        if s.link.is_open() {
+            rx.clear()
+            if !(s.link.recv(mut rx) is .Blocked) { s.link.close(mut s.watch); rx.clear() }
+        }
+        let reused = s.link.is_open()
+        if !reused {
+            let before = std.sys.Clock.now()
+            try { s.link.open(mut s.watch, o, s.tls)? } catch { NetFail { why } => fail fault(502, "upstream_unreachable", why) }
+            // Reaching the upstream takes as long without a proxy.
+            dialing += std.sys.Clock.now() - before
+        }
+        x.overhead_ns = less(std.sys.Clock.now() - r.t0, dialing)
+        let broke: Option<str> = try { s.link.send(mut s.watch, head.view_of(), r.body.view_of(), desk.plan.timeout_ns)?; .None } catch { NetFail { why } => .Some(why) }
+        let looked: u64 = 0
+        while broke.is_none() {
+            if head_end(rx.view_of(), looked) is .Some(size) {
+                let h = try { parse_response(rx.view_range(0, size))? } catch { BadHead { why } => fail fault(502, "bad_answer", "the upstream does not speak HTTP/1.1: $why") }
+                rx.consume(size)
+                looked = 0
+                // 100 Continue and 103 Early Hints announce the real answer.
+                if h.status >= 200 { return h }
+                if h.status == 101 { fail fault(502, "bad_answer", "the upstream changed the protocol") }
+                continue
+            }
+            looked = rx.len()
+            if looked > MAX_HEAD { fail fault(502, "bad_answer", "the answer head is larger than 64 KiB") }
+            match s.link.recv(mut rx) {
+                .Moved => {},
+                .Blocked => s.await_answer(desk.plan.timeout_ns)?,
+                .Ended => { broke = .Some("the upstream hung up without an answer") },
+                .Failed { why } => { broke = .Some(why) },
+            }
+        }
+        s.link.close(mut s.watch)
+        // An idle connection can close at the very moment it is used again. The upstream then never saw the request.
+        if !(reused && again && rx.is_empty()) { fail fault(502, "upstream_broke_off", broke ?? "") }
+        again = false
+    }
+}
+
+/// Passes the answer on, piece by piece. Answers whether the client connection can go on.
+priv fn Seat.relay(mut s: Seat, desk: Desk, r: Request, h: Head, mut rx: std.bytes.Bytes, mut x: Exchange) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let framing = response_framing(h, r.head.method) catch { BadHead { why } => {
+        x.error = "bad answer: $why"
+        x.status = 502
+        s.link.close(mut s.watch)
+        s.refuse_plain(502, "bad_answer", "the upstream sent a head that cannot be trusted: $why")
+        return false
+    } }
+    x.status = h.status
+    for i in 0..h.places.len() { x.headers.push(Header { name: text_of(h.name(i)), value: text_of(h.value(i)) }) }
+    let kind = h.get("content-type") ?? ""
+    x.events = kind.contains("event-stream")
+    // HTTP/1.0 has no chunks: such a client gets the plain bytes and the end of the connection.
+    let plain = r.head.old && framing == .Chunked
+    let keep = r.keep && framing != .UntilClose && !plain
+    let reader = Reader.new(x.events, desk.plan.capture)
+    let track = Body.new(framing)
+    let content = std.bytes.Bytes.with_capacity(16_384)
+    let out = answer_head(h, framing, plain, keep)
+    let began = std.sys.Clock.now()
+    let first = true
+    let arrived = began
+    while true {
+        content.clear()
+        let used = track.feed(rx.view_of(), mut content)
+        let sent = if first {
+            first = false
+            if plain { out.push_bytes(content.view_of()) } else { out.push_bytes(rx.view_range(0, used)) }
+            let done = s.say(out.view_of())
+            x.overhead_ns += std.sys.Clock.now() - began
+            done
+        } else if plain { s.say(content.view_of()) } else { s.say(rx.view_range(0, used)) }
+        reader.feed(content.view_of(), arrived)
+        rx.consume(used)
+        if !sent { x.error = "client_gone"; break }
+        if track.done { break }
+        if track.broken { x.error = "the chunks of the answer are damaged"; break }
+        match s.link.recv(mut rx) {
+            .Moved => { arrived = std.sys.Clock.now() },
+            .Blocked => {
+                let waited = try s.await_answer(desk.plan.timeout_ns)
+                if waited is .Err(f) { x.error = f.code.clone(); break }
+            },
+            .Ended if framing == .UntilClose => { track.done = true; break },
+            .Ended => { x.error = "the upstream broke off in the middle of the answer"; break },
+            .Failed { why } => { x.error = why; break },
+        }
+    }
+    let now = std.sys.Clock.now()
+    reader.end(now)
+    x.elapsed_ns = now - r.t0
+    x.res_bytes = reader.bytes
+    x.tokens = reader.tokens
+    if x.model.is_empty() { x.model = reader.model.clone() }
+    if reader.first_token_ns > 0 { x.ttft_ns = less(reader.first_token_ns, r.t0) }
+    if !track.done { x.omitted = "the answer was cut off" } else if reader.over { x.omitted = "larger than the capture limit" }
+    if x.error.is_empty() { x.error = reader.error.clone() }
+    x.kept = std.mem.replace(mut reader.kept, std.bytes.Bytes.new())
+    desk.settle(r, x, reader.tool)
+    // Bytes behind the end of an answer belong to nobody.
+    if !track.done || framing == .UntilClose || h.old || h.lists("connection", "close") || !rx.is_empty() { s.link.close(mut s.watch) }
+    keep && track.done && x.error != "client_gone"
+}
+
+/// Tells the breaker how a request ended.
+priv fn Desk.settle(desk: Desk, r: Request, x: Exchange, asked_for_tool: bool) needs { std.sys.Clock } {
+    if desk.plan.max_loops == 0 || x.error == "client_gone" { return }
+    let print = request_print(r.head.method, r.head.target, r.body.view_of())
+    let bad = x.status == 0 || x.status >= 400 || !x.error.is_empty()
+    let now = std.sys.Clock.now()
+    desk.breaker.with { mut b => if bad || asked_for_tool { b.note(print, now) } else { b.forget(print) } }
+}
+
+/// The breaker's word on a request: how often it came before, if that is too often.
+priv fn Desk.trip(desk: Desk, r: Request) -> Option<u64> needs { std.sys.Clock } {
+    if desk.plan.max_loops == 0 { return .None }
+    let now = std.sys.Clock.now()
+    let whole = request_print(r.head.method, r.head.target, r.body.view_of())
+    desk.breaker.with { mut b =>
+        let hit: Option<u64> = .None
+        for print in [whole, r.ask.tool_print.clone()] { if b.is_open(print, now) { hit = .Some(b.count(print, now)) } }
+        if hit.is_some() { b.trips += 1 } else { b.note(r.ask.tool_print, now) }
+        hit
+    }
+}
+
+priv fn Desk.report(desk: Desk, move x: Exchange) {
+    if desk.plan.recorder.is_idle() { return }
+    // The channel only closes after the last connection.
+    let _ = desk.outbox.send(Note.Web(move x))
+}
+
+priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, repeats: u64, mut x: Exchange) needs { std.sys.Net, std.sys.Clock } {
+    let window = desk.plan.window_ns / NS_PER_S
+    let what = if r.ask.tool.is_empty() { "The same request failed" } else { "The tool '${r.ask.tool}' was called with the same input and the same result" }
+    x.status = desk.plan.loop_status
+    x.error = "loop_detected"
+    x.tripped = true
+    let facts = ProblemFacts { code: "loop_detected", status: x.status, tool: clean_text(r.ask.tool), repeats, window_s: window, retry_after_s: window }
+    x.kept = s.refuse(facts, "bproxy circuit breaker: $what $repeats times within $window s. Nothing was sent to the provider. Change the approach before you try again.", r.keep)
+    x.res_bytes = x.kept.len()
+    x.elapsed_ns = std.sys.Clock.now() - r.t0
+}
+
+/// Answers one request. `false` ends the connection.
+priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    let r = match s.hear(desk.plan) { .Whole(r) => r, .Gone => return false, .Refused => { s.linger(); return false } }
+    let _ = desk.busy.fetch_add(1, std.sync.Ordering.AcqRel)
+    defer { let _ = desk.busy.fetch_sub(1, std.sync.Ordering.AcqRel) }
+    let host = if desk.plan.origin is .Some(o) { o.host.clone() } else { "" }
+    let x = Exchange {
+        at_ns: r.at_ns, method: r.head.method.clone(), target: r.head.target.clone(), model: r.ask.model.clone(), tool: r.ask.tool.clone(),
+        provider: if desk.plan.provider.is_empty() { provider_of(host, r.head.target) } else { desk.plan.provider.clone() },
+    }
+    let keep = r.keep
+    if desk.trip(r) is .Some(repeats) {
+        s.refuse_loop(desk, r, repeats, mut x)
+    } else if desk.replaying {
+        keep = s.replay(desk.cassette, r, mut x)
+    } else if desk.plan.origin is .Some(o) {
+        let rx = std.bytes.Bytes.with_capacity(16_384)
+        match try s.ask(desk, o, r, mut rx, mut x) {
+            .Ok(h) => { keep = s.relay(desk, r, h, mut rx, mut x) },
+            .Err(f) => {
+                x.error = f.code.clone()
+                x.elapsed_ns = std.sys.Clock.now() - r.t0
+                x.omitted = "no answer came"
+                s.link.close(mut s.watch)
+                desk.settle(r, x, false)
+                if !f.client_gone { let _ = s.refuse(ProblemFacts { code: f.code, status: f.status }, f.why, keep) } else { keep = false }
+            },
+        }
+    }
+    // Last, so that nothing above waits for the recorder.
+    x.request = r.body.into_vec()
+    desk.report(move x)
+    keep
+}
+
+/// Answers from the cassette. Nothing leaves this machine.
+priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, mut x: Exchange) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let key = cassette_key(r.head.method, r.head.target, r.body.view_of())
+    x.replayed = true
+    let take: Option<Record> = tape.with { mut c => if c.play(key) is .Some(at) { .Some(c.takes[at].clone()) } else { .None } }
+    let missing = "the cassette has no answer to this request"
+    let found: Result<Vec<u8>, str> = if take is .Some(t) { taken_body(t) } else { .Err(missing.clone()) }
+    if take is .Some(t) && found is .Ok(body) {
+        x.status = t.status
+        x.events = t.stream
+        x.model = t.model.clone()
+        x.tokens = Tokens { input: t.input_tokens, output: t.output_tokens, cached: t.cached_tokens, cache_write: t.cache_write_tokens, beside: t.total_tokens > t.input_tokens + t.output_tokens }
+        x.headers = t.headers.clone()
+        x.error = t.error.clone()
+        let sent = s.say(replay_answer(t, body, r).view_of())
+        x.ttft_ns = std.sys.Clock.now() - r.t0
+        x.elapsed_ns = x.ttft_ns
+        x.res_bytes = body.len()
+        x.kept = std.bytes.Bytes.from_vec(body.clone())
+        return sent && r.keep
+    }
+    let why = if found is .Err(w) { w.clone() } else { missing }
+    x.status = 404
+    x.error = "replay_miss"
+    x.omitted = why.clone()
+    x.elapsed_ns = std.sys.Clock.now() - r.t0
+    let _ = s.refuse(ProblemFacts { code: "replay_miss", status: 404 }, "bproxy replay: $why (key $key)", r.keep)
+    r.keep
+}
+
+/// A recorded answer on the wire. A stream comes back as chunks, one per event.
+priv fn replay_answer(t: Record, body: [u8], r: Request) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 1024)
+    out.push_str("HTTP/1.1 ${t.status} ${if t.status < 400 { "OK" } else { reason_of(t.status) }}\r\n")
+    for h in t.headers {
+        if is_hop(h.name) || same_word(h.name, "content-length") || h.value.contains(MARK) { continue }
+        out.push_str("${h.name}: ${h.value}\r\n")
+    }
+    out.push_str("x-bproxy: replay\r\n")
+    let chunks = t.stream && !r.head.old
+    let bare = r.head.method == "HEAD" || t.status == 204 || t.status == 304
+    if chunks { out.push_str("Transfer-Encoding: chunked\r\n") } else if !bare { out.push_str("Content-Length: ${body.len()}\r\n") }
+    out.push_str(if r.keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    if bare { return out }
+    if !chunks { out.push_bytes(body); return out }
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(std.bytes.find(body, at, body.len(), "\n\n") + 2, body.len())
+        out.push_hex(end - at, 1, .Lower)
+        out.push_str("\r\n")
+        out.push_bytes(body[at..end])
+        out.push_str("\r\n")
+        at = end
+    }
+    out.push_str("0\r\n\r\n")
+    out
+}
+
+/// Serves one client until it leaves.
+pub fn serve(desk: Desk, move client: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    defer { let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel) }
+    let opened = try Watch.open(client)
+    let .Ok(watch) = move opened else { std.sys.Net.close_quiet(move client); return }
+    let s = Seat { client: move client, rx: std.bytes.Bytes.with_capacity(16_384), link: Link {}, watch: move watch, tls: desk.tls_client() }
+    while s.turn(desk) {}
+    s.link.close(mut s.watch)
+    s.watch.close()
+    let Seat { client: fd, rx: _, link, watch: _, tls: secure_client } = move s
+    match move secure_client { .Some(c) => tls.Client.close(move c), .None => () }
+    let Link { plain, secure } = move link
+    match move plain { .Some(o) => std.sys.Net.close_quiet(move o), .None => () }
+    match move secure { .Some(o) => tls.io.Stream.close(move o), .None => () }
+    std.sys.Net.close_quiet(move fd)
+}

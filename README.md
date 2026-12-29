@@ -1,0 +1,180 @@
+# bproxy v1.0.0
+
+A local flight recorder and circuit breaker for agent traffic: LLM APIs over HTTP, and MCP servers over stdio.
+Pure Blood `0.0.26`; no Python. macOS (arm64) and Linux (x86_64).
+
+```sh
+bproxy http --upstream https://api.anthropic.com --log llm.jsonl --quota-out quota.json
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 your-agent
+
+bproxy mcp --log mcp.jsonl -- npx some-mcp-server
+
+bproxy stats llm.jsonl
+bproxy inspect llm.jsonl --errors-only --json
+```
+
+- **It stays out of the way.** Answers go out before bproxy reads them. Streams arrive event by event, byte for byte.
+- **It stops loops.** The seventh identical failure, or the seventh identical tool round, is answered here and costs nothing.
+- **It remembers.** One JSON line per call: time to first token, duration, tokens, rate limits, errors. The log is also the
+  cassette for `--replay`, which needs no network, no key and no server.
+- **It keeps secrets off the disk.** Keys reach the provider and nothing else. See [What is redacted](#what-is-redacted).
+- **It tells `broute` how much is left.** `--quota-out` writes a schema 1 usage snapshot from the rate-limit headers.
+
+## Build
+
+You need Blood `0.0.26` and Clang 16 or newer.
+
+```sh
+blood pkg fetch && blood build --release -o ./bproxy
+```
+
+## `bproxy http`
+
+| Option | Meaning |
+|---|---|
+| `--upstream URL` | Where requests go, `http` or `https`. A path in it is put before every request path |
+| `--listen ADDR` | Loopback only. Default `127.0.0.1:8787`; port 0 picks one, and standard error says which |
+| `--log FILE` | Appends one line per exchange, mode 0600 |
+| `--log-requests` | Keeps request bodies too, redacted. Off by default |
+| `--quota-out FILE` | Replaces the snapshot after each exchange, in one step, mode 0600 |
+| `--account ID`, `--provider NAME` | Names in the snapshot. The provider is guessed from the host, then from the path |
+| `--max-loops N`, `--loop-window SECS` | Repeats before the breaker trips (6, 0 turns it off) within this time (300) |
+| `--loop-status CODE` | 508 or 429 for a tripped request. Default 508 |
+| `--replay FILE` | Answers from a cassette. Nothing is sent anywhere |
+| `--max-body`, `--max-capture`, `--timeout`, `--max-conns` | 64 MiB per request, 16 MiB kept per answer, 600 s of silence, 128 connections |
+
+bproxy adds nothing to a request but `Accept-Encoding: identity`, because a compressed answer hides its token counts. It
+replaces `Host`, drops the headers that belong to one connection, and passes everything else on as it came.
+
+Errors of its own look like the provider's: `{"type":"error","error":{"type":"<code>",...},"bproxy":{...}}` with an
+`x-bproxy` header. The codes are `loop_detected`, `replay_miss` (404), `upstream_unreachable` and `upstream_broke_off` (502),
+`upstream_timeout` (504), `body_too_large` (413), `head_too_large` (431), `bad_request` (400) and `upgrade_unsupported` (501).
+
+## `bproxy mcp`
+
+```sh
+bproxy mcp [--log FILE] [--max-loops N] [--loop-window SECS] [--replay FILE] [--max-capture BYTES] -- COMMAND [ARGS...]
+```
+
+Put it in front of the server command in the client's configuration. Messages may stand on lines of their own or behind
+`Content-Length` heads. bproxy passes them on with every byte, and exits with the status of the server. When the session ends,
+the server and everything it started in its process group ends too.
+
+A log line holds the request with its answer. Notifications, and requests of the server, get lines of their own.
+
+## The breaker
+
+An agent that is stuck repeats itself in two ways, and bproxy looks for both:
+
+1. **The same request after a failure.** The whole request is the fingerprint. A plain success clears it, so polling is no loop.
+2. **The same tool, the same input, the same result, again.** The history grows, so no two requests are equal. The fingerprint is
+   the last tool call with its result, within one conversation. This works for the Anthropic, OpenAI and Gemini formats.
+
+The tripped request gets `508` (or `429`) with `x-should-retry: false` and a text that tells the model to change its approach. In MCP
+only failing calls count. A tripped `tools/call` gets a tool result with `isError: true`, because that is what the model reads;
+other requests get error `-32050`.
+
+## Replay
+
+A request finds its answer by SHA-256 over method, target and body; for MCP over method and parameters, without `_meta`.
+Headers do not count, so a replay needs no key. A request that was recorded several times gets its answers in that order, then
+the last one again. A miss is an error (`404`, or `-32051`), never a call to the real server.
+
+A replay sends what the log holds. If something was redacted, the replay has `[REDACTED]` in its place, and the record says
+`"redacted":true`. A recorded stream comes back at once, not at its old pace. An answer that was cut off, was larger than
+`--max-capture`, or held a secret spread over several events has no body to replay; `body_omitted` says why.
+
+## What is redacted
+
+Everything passes through [`bsafe`](https://github.com/vilmerfrost/bsafe) and a second pass of its own before it is written.
+
+- **Request headers are never logged.** `Authorization`, `x-api-key`, `api-key` and `Cookie` cannot reach a log.
+- **Response headers** whose name speaks of a key, cookie, token or signature lose their value; `Set-Cookie` is one of them.
+- **Bodies, paths and errors** lose values under secret names (`password`, `api_key`, ...) and tokens of a known shape: `sk-`,
+  `ghp_`, `gho_`, `github_pat_`, `glpat-`, `xox?-`, `AKIA`, `AIza`, `Bearer ...` and more. JSON stays JSON.
+- **A token spread over several stream events** is found by reading the text as a whole. Its body is then not kept.
+
+**This has limits.** A password in a sentence, or a key of a shape nobody knows, looks like any other word and is logged. Logs hold
+prompts and answers. Treat them as private.
+
+## The quota snapshot
+
+Read from `anthropic-ratelimit-*` (also the `unified` ones of subscriptions), `x-ratelimit-*`, `x-codex-*` and `retry-after`:
+
+```json
+{"schema":1,"quota_source":"bproxy","provider":"claude","headroom_pct":19.0,"resets_at":"2099-01-01T00:00:00Z",
+ "recent_429":0,"burn_tokens_per_min":1000.0,"accounts":[{"id":"claude","windows":[{"kind":"session","used_percent":81.0}]}]}
+```
+
+The tightest limit gives `headroom_pct`. A 429 leaves 0 until its `retry-after` is over. `recent_429` and the burn rate cover
+the last 30 minutes. Use it with `broute pick --usage-snapshot quota.json`.
+
+## Speed
+
+Torture checks 3 and 20 measure this on your machine. These numbers come from one Apple silicon Mac and one Linux x86_64
+machine, over loopback, with log and quota on.
+
+| | macOS arm64 | Linux x86_64 |
+|---|---:|---:|
+| Added per HTTP round trip, p50 | 7 to 19 µs | 24 to 39 µs |
+| bproxy's own time per HTTP request, p50 / p95 | 3 to 6 / 6 to 13 µs | 7 to 9 / 16 to 18 µs |
+| bproxy's own time per MCP call, p50 / p95 | 1 / 2 to 4 µs | 5 to 6 / 6 to 11 µs |
+
+Cleaning, hashing and disk writes happen in a task of their own, after the answer has gone out.
+
+## Limits
+
+- **TLS to the upstream is young.** It is Blood's own `tls` package, an early pre-alpha that nobody has audited. It checks
+  certificates against the roots of the system, and torture check 13 proves that a false one gets no key. If that is not
+  enough for you, run a TLS client you trust, such as `stunnel`, and give bproxy its `http://` address.
+- **A request is read whole before it goes out**, because the breaker has to see it first. Answers stream.
+- HTTP/1.1 only: no HTTP/2, WebSockets or `CONNECT`.
+- Only loopback addresses are served, without a password. Every local process can use the proxy, with its own key.
+- One `bproxy http` has one upstream and one account.
+- The log only grows. Nothing rotates it.
+- The breaker's memory ends with the process. MCP batches pass, but the breaker does not look into them.
+
+## Off switch and exit status
+
+`BPROXY_OFF=1` turns bproxy off: `mcp` hands its own streams to the server and stays out, `http` exits with 78.
+
+Exit status: 0 done, 1 failed, 2 wrong usage, 78 turned off. `mcp` exits with the status of its server.
+
+## Torture checks
+
+`bproxy torture-check --all` runs the built program against real sockets and processes: a scripted upstream, an impostor with a
+false certificate, and an MCP server that misbehaves on request. A check that cannot run counts as failed. `--only N` runs one.
+
+1. Bytes in both directions: chunks, `HEAD`, early hints, pipelining, 64 MiB
+2. Live event streams, time to first token, tokens of two dialects
+3. Added latency under 1 ms
+4. 22 secrets in headers, queries, bodies and streams: none on the disk
+5. Rate limits, atomic 0600 snapshot, 429
+6. Damaged, cut and silent streams
+7. The breaker, and what must not trip it
+8. HTTP replay, byte for byte, offline
+9. Size and connection limits, request smuggling
+10. A client that hangs up lets the upstream go
+11. Shutdown with a running stream, an idle client and one that never reads
+12. 24 clients at once
+13. A false certificate gets no key
+14. Wrong usage, a dead upstream, `BPROXY_OFF=1`
+15. `stats`, `inspect`, `doctor`, and a log that a crash cut off
+16. MCP bytes in both framings, junk and exit status included
+17. MCP requests from both sides
+18. The MCP breaker
+19. MCP replay, byte for byte, twice
+20. MCP overhead under 100 µs at the median
+21. MCP secrets
+22. No process outlives its session, grandchildren included
+23. MCP with `BPROXY_OFF=1`
+24. A file and `/dev/null` as standard input
+
+## Dependencies
+
+| Package | Source | For |
+|---|---|---|
+| `bsafe` | Git, commit `bd21c96f58007b7b8d8dda26775241bd849f531b`, `caps: [.Fs]` | Redaction |
+| `tls`, `tls.io` | Blood `0.0.26` | `https` upstreams |
+
+MIT license, see [LICENSE](LICENSE).

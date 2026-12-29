@@ -1,0 +1,204 @@
+namespace bproxy
+
+// The torture checks of `bproxy mcp`. The server behind the wiretap is `bproxy mock-mcp`.
+
+priv fn expect(what: str, line: str, part: str) fails { Flaw } {
+    if !line.contains(part) { fail Flaw { why: "$what: no '$part' in ${clip(line, 300)}" } }
+}
+
+/// Lines with a carriage return, blank lines, junk, a batch, ids of all kinds and a message over the capture limit.
+priv fn odd_messages() -> Vec<str> {
+    let long = std.bytes.Bytes.new()
+    for _ in 0..200_000 { long.push_byte('z') }
+    [
+        GREETING, READY, call(1, "echo", "{\"å\":\"\\u00e5\\n\",\"n\":1.50}"), "  {\"jsonrpc\" : \"2.0\", \"id\":\"text-id\", \"method\":\"tools/list\"}  ",
+        call(2, "progress", "{}"), call(3, "boom", "{}"), call(4, "fail", "{}"), call(5, "echo", "{\"long\":\"${text_of(long.view_of())}\"}"),
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"no/such\"}", call(7, "big", "{}"), call(8, "ask", "{}"), "{\"jsonrpc\":\"2.0\",\"id\":\"from-server\",\"result\":{\"roots\":[]}}",
+        call(9, "count", "{}"),
+    ]
+}
+
+pub fn check_mcp_bytes(l: Lab) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let messages = odd_messages()
+    let moved: u64 = 0
+    for framed in [false, true] {
+        let input = script(messages, framed)
+        if !framed { input.push_str("\r\n\nthis is no json\n[1,2\n${call(10, "echo", "{}")}\r\n") }
+        // The last one never gets its newline.
+        if !framed { input.push_str(call(11, "count", "{}")) }
+        let direct = l.run(["mock-mcp", "--exit", "7"], input.view_of(), [])?
+        let through = l.run(["mcp", "--log", l.path("log$framed.jsonl"), "--max-capture", "100000", "--", l.program.clone(), "mock-mcp", "--exit", "7", "--tally", l.path("tally$framed")], input.view_of(), [])?
+        need(direct.out.len() > 3_000_000 && direct.code() == 7, "the mock server does not work: ${direct.out.len()} ${direct.code()}")?
+        need(through.out == direct.out, "framed=$framed: the client got other bytes than the server sent (${through.out.len()} and ${direct.out.len()})")?
+        need(through.code() == 7, "the exit status of the server got lost: ${through.code()} ${through.err}")?
+        let tally = read_file(l.path("tally$framed"))?
+        need(tally.contains("junk") == !framed && tally.contains("answer") && tally.contains("notifications/initialized"), "messages got lost: $tally")?
+        moved += direct.out.len()
+        let kept: u64 = 0
+        for r in wait_records(l.path("log$framed.jsonl"), 12)? {
+            if r.body is .Some(b) { need(b.len() < 100_001, "a message over the capture limit was logged")? }
+            if r.from == "exchange" && r.ok { kept += 1 }
+        }
+        need(kept >= 5, "only $kept exchanges are in the log")?
+    }
+    "lines and Content-Length frames: $moved bytes came through unchanged, the exit status too"
+}
+
+pub fn check_mcp_session(l: Lab) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let t = l.talk(["--log", log.clone()], [])?
+    let failed: Option<Flaw> = try {
+        expect("greeting", t.ask(GREETING)?, "\"serverInfo\"")?
+        t.tell(READY)?
+        // The server asks back in the middle of a call.
+        expect("a question of the server", t.ask(call(1, "ask", "{}"))?, "roots/list")?
+        expect("the answer to it", t.ask("{\"jsonrpc\":\"2.0\",\"id\":\"from-server\",\"result\":{\"roots\":[\"here\"]}}")?, "here")?
+        // A slow call must not hold up a quick one behind it for longer than the server does.
+        expect("progress", t.ask(call(2, "progress", "{}"))?, "notifications/progress")?
+        expect("the call after it", t.hear()?, "done")?
+        expect("a slow call", t.ask(call(3, "slow", "{}"))?, "slept")?
+        t.tell(call(4, "quiet", "{}"))?
+        expect("a call after a silent one", t.ask(call(5, "count", "{}"))?, "call ")?
+        .None
+    } catch { e => .Some(e) }
+    let ended = Talk.end(move t, .None)?
+    if failed is .Some(f) { fail f.clone() }
+    need(ended is .Code { code } && code == 0, "the wiretap did not end with the server")?
+    let slow = 0.0
+    let open: u64 = 0
+    for r in wait_records(log, 8)? {
+        if r.tool == "slow" { slow = r.elapsed_ms }
+        if r.error == "no answer" { open += 1 }
+    }
+    need(slow >= 80.0 && slow < 400.0, "the slow call took $slow ms in the log")?
+    need(open == 2, "$open calls without an answer in the log, expected 2")?
+    "both sides asked and answered, slow call logged with $slow ms, 2 unanswered calls named"
+}
+
+pub fn check_mcp_breaker(l: Lab) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let tally = l.path("tally")
+    let t = l.talk(["--log", log.clone()], ["--tally", tally.clone()])?
+    defer Talk.kill(move t)
+    let id: u64 = 0
+    for i in 0..6 { id += 1; expect("failure ${i + 1}", t.ask(call(id, "fail", "{\"path\":\"x\"}"))?, "no such file")? }
+    let stop = t.ask("{\"jsonrpc\":\"2.0\",\"id\":\"seven\",\"method\":\"tools/call\",\"params\":{\"_meta\":{\"progressToken\":77},\"name\":\"fail\",\"arguments\":{\"path\":\"x\"}}}")?
+    expect("the seventh failure", stop, "circuit breaker")?
+    expect("the seventh failure", stop, "\"id\":\"seven\"")?
+    expect("the seventh failure", stop, "\"isError\":true")?
+    expect("other input", t.ask(call(50, "fail", "{\"path\":\"y\"}"))?, "no such file")?
+    // A protocol error counts as well.
+    for i in 0..6 { expect("error ${i + 1}", t.ask(call(100 + i, "boom", "{}"))?, "it broke")? }
+    expect("the seventh error", t.ask(call(107, "boom", "{}"))?, "circuit breaker")?
+    for i in 0..20 { expect("a repeated success", t.ask(call(200 + i, "count", "{}"))?, "call ")? }
+    let seen = read_file(tally)?
+    need(times_in(seen, "fail\n") == 7 && times_in(seen, "boom\n") == 6 && times_in(seen, "count\n") == 20, "the server saw other calls: $seen")?
+    let trips: u64 = 0
+    for r in wait_records(log, 35)? { if r.loop_tripped { trips += 1 } }
+    need(trips == 2, "$trips trips in the log")?
+    "the 7th identical failing call was answered by bproxy and never reached the server; 20 equal successes passed"
+}
+
+pub fn check_mcp_replay(l: Lab) -> str needs { std.sys.Process, std.sys.Env } fails { Flaw } {
+    // `count` gives another answer each time: a replay has to keep their order.
+    let messages: Vec<str> = [
+        GREETING, READY, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", call(2, "count", "{}"), call(3, "count", "{}"), call(4, "progress", "{}"), call(5, "fail", "{\"a\":1}"),
+        call(6, "boom", "{}"), call(7, "count", "{}"),
+    ]
+    for framed in [false, true] {
+        let input = script(messages, framed)
+        let log = l.path("log$framed.jsonl")
+        let live = l.run(["mcp", "--log", log.clone(), "--", l.program.clone(), "mock-mcp"], input.view_of(), [])?
+        let first = l.run(["mcp", "--replay", log.clone()], input.view_of(), [])?
+        let second = l.run(["mcp", "--replay", log.clone()], input.view_of(), [])?
+        need(live.code() == 0 && first.code() == 0, "exit ${live.code()} and ${first.code()}: ${first.err}")?
+        need(first.out == live.out, "framed=$framed: the replay differs from the recording:\n${clip(first.out, 1500)}\n${clip(live.out, 1500)}")?
+        need(second.out == first.out, "two replays differ")?
+    }
+    // Other ids, another client, blanks: the same questions.
+    let log = l.path("logfalse.jsonl")
+    let other = script([
+        "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"other\"}}}", call(900, "count", "{}"), call(901, "never", "{}"),
+    ], false)
+    let r = l.run(["mcp", "--replay", log.clone()], other.view_of(), [])?
+    let lines = r.out.split("\n")
+    expect("another id", lines[0], "\"id\" :\"a\"")?
+    expect("another id", lines[1], "\"id\" :900")?
+    expect("a call nobody recorded", lines[2], "-32051")?
+    "8 answers and a notification came back byte for byte, twice, without a server; a miss is an error"
+}
+
+pub fn check_mcp_speed(l: Lab) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let t = l.talk(["--log", log.clone()], [])?
+    defer Talk.kill(move t)
+    let trips: Vec<f64> = []
+    for i in 0..2000 {
+        let t0 = std.perf.now_ns()
+        let _ = t.ask(call(i, "echo", "{\"text\":\"some input of an ordinary size\",\"n\":$i}"))?
+        trips.push((std.perf.now_ns() - t0).to_f64() / 1000.0)
+    }
+    sort_numbers(mut trips)
+    let own: Vec<f64> = [r.overhead_us.to_f64() for r in wait_records(log, 2000)?]
+    sort_numbers(mut own)
+    let (mid, high) = (percentile(own, 50), percentile(own, 95))
+    need(mid < 100.0 && high < 1000.0, "bproxy adds $mid us at the median and $high us at the 95th percentile")?
+    "2000 calls with the log on: bproxy's own time p50 $mid us, p95 $high us; whole round trip p50 ${round2(percentile(trips, 50))} us"
+}
+
+pub fn check_mcp_secrets(l: Lab) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let t = l.talk(["--log", log.clone()], [])?
+    defer Talk.kill(move t)
+    let args = "{\"api_key\":\"plainSECRETaaaa\",\"password\":\"hunter2\",\"header\":\"Authorization: Bearer sk-ant-api03-callSECRETaaaaaaaaaa\",\"note\":\"x\\ngho_callSECRETbbbbbbbbbbbbbbbbbbbbbbbb1\"}"
+    expect("the server gets the real input", t.ask(call(1, "echo", args))?, "callSECRETbbbb")?
+    expect("the client gets the real answer", t.ask(call(2, "leak", "{}"))?, "ghp_mcpanswerSECRET")?
+    for i in 0..7 { let _ = t.ask(call(10 + i, "fail", "{\"token\":\"ghp_loopSECRETaaaaaaaaaaaaaaaaaaaaaaaa1\"}"))? }
+    let all = wait_records(log, 9)?
+    let text = read_file(log)?
+    for word in ["SECRET", "sk-ant-", "ghp_", "gho_", "hunter2"] { need(!text.contains(word), "$word is in the log")? }
+    need(all[0].redacted && all[1].redacted && (all[1].body ?? "").contains(MARK), "the records do not say that they were redacted")?
+    need((std.sys.Fs.lstat(log) catch { e => fail flaw_io("no log", e) }).mode.to_u32() & 511 == 384, "others can read the log")?
+    "keys in arguments, answers and a broken loop: 0 in ${text.len()} bytes on disk, all delivered"
+}
+
+pub fn check_mcp_leaks(l: Lab) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let pids: Vec<u64> = []
+    // The end of the input, a signal, and a server that dies with a child of its own still running.
+    for way in 0..3 {
+        let t = l.talk([], [])?
+        pids.push(t.child.pid().to_u64())
+        let failed: Option<Flaw> = try {
+            let line = t.ask(call(1, "orphan", "{}"))?
+            let at = std.bytes.find(line, 0, line.len(), "\"text\":\"") + 8
+            let end = std.bytes.find_byte(line, std.num.min(at, line.len()), line.len(), '"')
+            let pid = if end < line.len() { number_in(line[at..end]) ?? 0 } else { 0 }
+            need(pid > 0 && is_alive(pid), "the server started nothing: $line")?
+            pids.push(pid)
+            if way == 2 { t.tell(call(2, "die", "{}"))? }
+            .None
+        } catch { e => .Some(e) }
+        let ended = Talk.end(move t, if way == 1 { .Some(std.os.SIGTERM) } else { .None })?
+        if failed is .Some(f) { fail f.clone() }
+        if way == 0 { need(ended is .Code { code } && code == 0, "the end of the input did not end the session well")? }
+        if way == 2 { need(ended is .Code { code } && code == 9, "the exit status of the dead server got lost")? }
+    }
+    let until = std.perf.now_ns() + 3 * NS_PER_S
+    for pid in pids { while is_alive(pid) { need(std.perf.now_ns() < until, "process $pid outlived its session")?; std.time.sleep(std.time.millis(10)) } }
+    let none = l.run(["mcp", "--", "/no/such/server"], "", [])?
+    need(none.code() == 1 && none.err.contains("cannot start"), "a server that is not there ends with ${none.code()}")?
+    "end of input, SIGTERM and a crashed server: ${pids.len()} processes, grandchildren included, all gone"
+}
+
+pub fn check_mcp_off(l: Lab) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    let messages: Vec<str> = [GREETING, READY]
+    for i in 0..9 { messages.push(call(i + 1, "fail", "{}")) }
+    let input = script(messages, false)
+    let direct = l.run(["mock-mcp", "--exit", "3"], input.view_of(), [])?
+    let off = l.run(["mcp", "--log", log.clone(), "--", l.program.clone(), "mock-mcp", "--exit", "3"], input.view_of(), ["BPROXY_OFF=1"])?
+    need(off.out == direct.out && off.code() == 3, "turned off, bproxy still changes something: ${off.code()} ${off.err}")?
+    need((try std.sys.Fs.lstat(log)).is_err(), "turned off, bproxy wrote a log")?
+    need(times_in(off.out, "no such file") == 9, "turned off, the breaker still works")?
+    "same bytes, same exit status, no log, no breaker"
+}

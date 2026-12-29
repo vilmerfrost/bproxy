@@ -1,0 +1,220 @@
+namespace bproxy
+
+// Turns the rate-limit headers that pass by into a schema 1 quota snapshot. `broute` reads `accounts`; the
+// fields beside it say the same for people and simpler tools.
+
+/// Requests older than this no longer count for the burn rate or as a recent 429.
+const RECENT_NS: i64 = 1_800_000_000_000
+const SECOND: i64 = 1_000_000_000
+
+@derive(std.Json)
+pub struct Header { pub name: str, pub value: str }
+
+@derive(std.Json)
+pub struct Window {
+    /// `session` or `week`: the two kinds that broute knows. A limit per minute is a short session.
+    pub kind: str,
+    pub name: str,
+    pub used_percent: f64,
+    pub resets_at: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Account {
+    pub id: str,
+    pub provider: str,
+    pub status: str,
+    pub reading_at: Option<str> = .None,
+    pub stale: bool = false,
+    pub windows: Vec<Window> = [],
+    pub headroom_pct: Option<f64> = .None,
+    pub resets_at: Option<str> = .None,
+    pub recent_429: u64 = 0,
+    pub burn_tokens_per_min: f64 = 0.0,
+    pub quota_source: str = "bproxy",
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub schema: u64 = 1,
+    pub quota_source: str = "bproxy",
+    pub collected_at: str,
+    pub provider: str,
+    pub headroom_pct: Option<f64> = .None,
+    pub resets_at: Option<str> = .None,
+    pub recent_429: u64 = 0,
+    pub burn_tokens_per_min: f64 = 0.0,
+    pub accounts: Vec<Account> = [],
+}
+
+@derive(Copy)
+priv struct Spent { at: i64, tokens: u64, limited: bool }
+
+/// Everything the snapshot is made of. One proxy has one upstream and so one account.
+pub struct Quota {
+    pub account: str,
+    pub provider: str = "unknown",
+    priv windows: Vec<Window> = [],
+    priv read_at: i64 = 0,
+    priv spent: Vec<Spent> = [],
+}
+
+pub fn Quota.new(account: str) -> Quota { Quota { account: account.clone() } }
+
+priv fn value_of(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers { if same_word(h.name, name) { return .Some(h.value.trim().clone()) } }
+    .None
+}
+
+priv fn float_of(s: str) -> Option<f64> {
+    let x = std.num.parse_f64(s.trim()) catch { std.Malformed { .. } => return .None }
+    // NaN and the infinities fail both comparisons.
+    if x >= -1.0e15 && x <= 1.0e15 { .Some(x) } else { .None }
+}
+
+/// `6m0s`, `1h2m`, `20ms`, `1.5s` or plain seconds.
+pub fn duration_ns(s: str) -> Option<i64> {
+    let d: [u8] = s.trim()
+    if d.is_empty() || d.len() > 40 { return .None }
+    let total = 0.0
+    let i: u64 = 0
+    while i < d.len() {
+        let from = i
+        while i < d.len() && (std.text.is_ascii_digit(d[i]) || d[i] == '.') { i += 1 }
+        let .Some(n) = float_of(text_of(d[from..i])) else { return .None }
+        let unit = i
+        while i < d.len() && std.text.is_ascii_alpha(d[i]) { i += 1 }
+        let scale = match text_of(d[unit..i]) {
+            "ms" => 0.001, "" | "s" => 1.0, "m" => 60.0, "h" => 3600.0, "d" => 86400.0, _ => return .None,
+        }
+        if i == from { return .None }
+        total = total + n * scale
+    }
+    if total > 1.0e9 { return .None }
+    .Some((total * 1.0e9).to_i64())
+}
+
+/// A reset as providers write it: RFC 3339, Unix seconds, or a time from now.
+pub fn reset_ns(s: str, now: i64) -> i64 {
+    let t = s.trim().clone()
+    if t.contains("T") && t.contains(":") { return try { std.time.parse_rfc3339(t)?.ns } catch { std.Malformed { .. } => 0 } }
+    if number_in(t) is .Some(n) && n > 1_000_000_000 && n < 9_000_000_000 { return n.to_i64() * SECOND }
+    if duration_ns(t) is .Some(ns) { return now + ns }
+    0
+}
+
+priv fn window(kind: str, name: str, used: f64, resets: i64) -> Window {
+    Window {
+        kind: kind.clone(), name: name.clone(), used_percent: round2(std.num.clamp(used, 0.0, 100.0)),
+        resets_at: if resets > 0 { .Some(rfc3339(resets)) } else { .None },
+    }
+}
+
+/// All windows one response tells about.
+pub fn read_windows(headers: Vec<Header>, now: i64) -> Vec<Window> {
+    let out: Vec<Window> = []
+    for what in ["requests", "tokens", "input-tokens", "output-tokens"] {
+        let head = "anthropic-ratelimit-$what"
+        limit_window(headers, LimitNames { limit: "$head-limit", left: "$head-remaining", reset: "$head-reset" }, what, now, mut out)
+    }
+    for what in ["requests", "tokens"] {
+        let names = LimitNames { limit: "x-ratelimit-limit-$what", left: "x-ratelimit-remaining-$what", reset: "x-ratelimit-reset-$what" }
+        limit_window(headers, names, what, now, mut out)
+    }
+    limit_window(headers, LimitNames { limit: "x-ratelimit-limit", left: "x-ratelimit-remaining", reset: "x-ratelimit-reset" }, "requests", now, mut out)
+    // Subscriptions: a share between 0 and 1 for five hours and for seven days.
+    for (span, kind) in [("5h", "session"), ("7d", "week")] {
+        let .Some(raw) = value_of(headers, "anthropic-ratelimit-unified-$span-utilization") else { continue }
+        let .Some(share) = float_of(raw) else { continue }
+        let reset = value_of(headers, "anthropic-ratelimit-unified-$span-reset") ?? ""
+        out.push(window(kind, "unified-$span", share * 100.0, reset_ns(reset, now)))
+    }
+    for (span, kind) in [("primary", "session"), ("secondary", "week")] {
+        let .Some(raw) = value_of(headers, "x-codex-$span-used-percent") else { continue }
+        let .Some(used) = float_of(raw) else { continue }
+        let reset = value_of(headers, "x-codex-$span-reset-at") ?? value_of(headers, "x-codex-$span-reset-after-seconds") ?? ""
+        out.push(window(kind, "codex-$span", used, reset_ns(reset, now)))
+    }
+    out
+}
+
+/// The headers that describe one limit.
+priv struct LimitNames { limit: str, left: str, reset: str }
+
+priv fn limit_window(headers: Vec<Header>, names: LimitNames, name: str, now: i64, mut out: Vec<Window>) {
+    let .Some(a) = value_of(headers, names.limit) else { return }
+    let .Some(b) = value_of(headers, names.left) else { return }
+    let .Some(most) = float_of(a) else { return }
+    let .Some(left) = float_of(b) else { return }
+    if most <= 0.0 { return }
+    out.push(window("session", name, (1.0 - left / most) * 100.0, reset_ns(value_of(headers, names.reset) ?? "", now)))
+}
+
+/// Takes in one finished exchange.
+pub fn Quota.note(mut q: Quota, provider: str, status: u64, headers: Vec<Header>, tokens: u64, now: i64) {
+    if provider != "unknown" && !provider.is_empty() { q.provider = provider.clone() }
+    q.spent.push(Spent { at: now, tokens, limited: status == 429 })
+    let fresh = read_windows(headers, now)
+    if status == 429 {
+        // The provider said no, whatever its other numbers say.
+        let wait = reset_ns(value_of(headers, "retry-after") ?? "60", now)
+        fresh.push(window("session", "retry-after", 100.0, if wait > now { wait } else { now + 60 * SECOND }))
+    }
+    if fresh.is_empty() { return }
+    q.read_at = now
+    for w in move fresh {
+        let i: u64 = 0
+        while i < q.windows.len() && q.windows[i].name != w.name { i += 1 }
+        if i < q.windows.len() { q.windows[i] = w } else { q.windows.push(w) }
+    }
+}
+
+pub fn Quota.snapshot(mut q: Quota, now: i64) -> Snapshot {
+    let old: u64 = 0
+    while old < q.spent.len() && q.spent[old].at < now - RECENT_NS { old += 1 }
+    if old > 0 { q.spent = q.spent.slice(old, q.spent.len()) }
+    let tokens: u64 = 0
+    let hits: u64 = 0
+    let first = now
+    for s in q.spent {
+        tokens += s.tokens
+        if s.limited { hits += 1 }
+        if s.at < first { first = s.at }
+    }
+    let minutes = std.num.max((now - first).to_f64() / 60.0e9, 1.0)
+    let burn = round2(tokens.to_f64() / minutes)
+    let live: Vec<Window> = []
+    let tight = -1.0
+    let resets: Option<str> = .None
+    for w in q.windows {
+        let ends = reset_ns(w.resets_at ?? "", now)
+        let over = ends > 0 && ends <= now
+        if (over && w.name == "retry-after") || ((over || ends == 0) && q.read_at < now - RECENT_NS) { continue }
+        // A limit that has been reset since is a limit with all its room. Limits per minute do that all the time.
+        let seen = if over { window(w.kind, w.name, 0.0, 0) } else { w.clone() }
+        if seen.used_percent > tight { tight = seen.used_percent; resets = seen.resets_at.clone() }
+        live.push(seen)
+    }
+    let room: Option<f64> = if tight >= 0.0 { .Some(round2(100.0 - tight)) } else { .None }
+    let account = Account {
+        id: if q.account.is_empty() { q.provider.clone() } else { q.account.clone() },
+        provider: q.provider.clone(), status: if room.is_some() { "ok" } else { "no_reading" },
+        reading_at: if q.read_at > 0 { .Some(rfc3339(q.read_at)) } else { .None },
+        windows: move live, headroom_pct: room, resets_at: resets.clone(), recent_429: hits, burn_tokens_per_min: burn,
+    }
+    Snapshot {
+        collected_at: rfc3339(now), provider: q.provider.clone(), headroom_pct: room, resets_at: resets, recent_429: hits,
+        burn_tokens_per_min: burn, accounts: [account],
+    }
+}
+
+/// Replaces `path` in one step with a file only its owner can read.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 0o600)?
+    let failed: Option<std.sys.IoError> = try { staged.write_all(bytes)?; .None } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        std.sys.AtomicFile.abort(move staged)
+        fail e.clone()
+    }
+    std.sys.AtomicFile.commit(move staged)?
+}
