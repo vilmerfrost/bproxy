@@ -93,9 +93,12 @@ pub fn parse_request(d: [u8]) -> Head fails { BadHead } {
 
 pub fn parse_response(d: [u8]) -> Head fails { BadHead } {
     let end = std.bytes.find(d, 0, d.len(), "\r\n")
-    if end < 12 || !std.bytes.starts_with(d, "HTTP/1.") || d[8] != ' ' { fail bad("not an HTTP/1.1 status line") }
+    if end < 12 || !std.bytes.starts_with(d, "HTTP/1.") || (d[7] != '0' && d[7] != '1') || d[8] != ' ' { fail bad("not an HTTP/1.1 status line") }
     let .Some(status) = number_in(d[9..12]) else { fail bad("not an HTTP status") }
     if status < 100 || (end > 12 && d[12] != ' ') { fail bad("not an HTTP status") }
+    for i in 13..end {
+        if (d[i] < 32 && d[i] != '\t') || d[i] == 127 { fail bad("control byte in the status reason") }
+    }
     let reason = if end > 13 { text_of(d[13..end]) } else { "" }
     let h = Head { raw: d.to_vec(), status, reason, old: d[7] == '0' }
     header_lines(d, end + 2, mut h)?
@@ -144,9 +147,12 @@ pub fn request_framing(h: Head) -> Framing fails { BadHead } {
 }
 
 pub fn response_framing(h: Head, method: str) -> Framing fails { BadHead } {
+    let length = declared_length(h)?
+    let chunked = is_chunked(h)?
+    if chunked && (length.is_some() || h.old) { fail bad("Transfer-Encoding together with Content-Length or HTTP/1.0") }
     if method == "HEAD" || h.status == 204 || h.status == 304 { return .Empty }
-    if is_chunked(h)? { return .Chunked }
-    match declared_length(h)? { .Some(0) => .Empty, .Some(n) => .Length { n }, .None => .UntilClose }
+    if chunked { return .Chunked }
+    match length { .Some(0) => .Empty, .Some(n) => .Length { n }, .None => .UntilClose }
 }
 
 @derive(Copy, Eq)

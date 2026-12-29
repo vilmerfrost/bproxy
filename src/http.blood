@@ -12,6 +12,7 @@ const DRAIN_NS: u64 = 2_000_000_000
 
 pub struct HttpPlan {
     pub listen: std.sys.SocketAddr,
+    pub ready_file: str = "",
     pub origin: Option<Origin> = .None,
     pub recorder: RecorderPlan = RecorderPlan {},
     pub provider: str = "",
@@ -30,6 +31,7 @@ pub struct Desk {
     /// The root certificates, for an `https` upstream.
     pub roots: Option<std.sync.Shared<tls.TrustStore>>,
     pub breaker: Mutex<Breaker>,
+    pub routes: Mutex<Routes>,
     /// Empty unless `replaying`.
     pub cassette: Mutex<Cassette>,
     pub replaying: bool,
@@ -49,7 +51,7 @@ pub struct Seat {
 }
 
 /// A request that is complete.
-priv struct Request { head: Head, body: std.bytes.Bytes, ask: Ask, at_ns: i64, t0: u64, keep: bool }
+priv struct Request { head: Head, body: std.bytes.Bytes, ask: Ask, whole_print: str = "", at_ns: i64, t0: u64, keep: bool }
 
 priv fn reason_of(status: u64) -> str {
     match status {
@@ -67,13 +69,36 @@ priv struct Problem { @std.Json(rename: "type") kind: str = "error", error: Prob
 
 @derive(std.Json)
 pub struct ProblemFacts {
+    @std.Json(omit_empty) pub reason: str = "",
     pub code: str, pub status: u64, pub tool: str = "", pub repeats: u64 = 0, pub window_s: u64 = 0, pub retry_after_s: u64 = 0,
 }
 
-priv fn Seat.say(mut s: Seat, d: [u8]) -> bool needs { std.sys.Net } { (try std.sys.Net.send(s.client, d)).is_ok() }
+priv fn Seat.say(mut s: Seat, d: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let at: u64 = 0
+    while at < d.len() {
+        if std.tasks.scope_cancelled() { return false }
+        match try std.sys.Net.send_vectored2(s.client, d[at..], d[0..0]) {
+            .Ok(0) => return false,
+            .Ok(n) => { at += n },
+            .Err(e) if e.kind is .WouldBlock => {
+                // Wait only on the slow reader. The upstream may already have more data.
+                let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+                defer { tolerate(try std.sys.Poll.close(mut poll)) }
+                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+                let ready = try {
+                    std.sys.Poll.register_fd(mut poll, s.client.borrow(), std.sys.Token { raw: CLIENT }, std.sys.Interest.of(.Writable))?
+                    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(NS_PER_S))?
+                }
+                if ready.is_err() { return false }
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
 
 /// An answer of our own, in the shape that the Anthropic and OpenAI clients read their errors in.
-priv fn Seat.refuse(mut s: Seat, facts: ProblemFacts, message: str, keep: bool) -> std.bytes.Bytes needs { std.sys.Net } {
+priv fn Seat.refuse(mut s: Seat, facts: ProblemFacts, message: str, keep: bool) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } {
     let body = std.json.encode(Problem { error: ProblemText { kind: facts.code.clone(), code: facts.code.clone(), message: message.clone() }, bproxy: facts.clone() })
     let out = std.bytes.Bytes.with_capacity(body.len() + 256)
     out.push_str("HTTP/1.1 ${facts.status} ${reason_of(facts.status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
@@ -86,7 +111,7 @@ priv fn Seat.refuse(mut s: Seat, facts: ProblemFacts, message: str, keep: bool) 
     std.bytes.Bytes.from_vec(std.bytes.of_str(body))
 }
 
-priv fn Seat.refuse_plain(mut s: Seat, status: u64, code: str, message: str) needs { std.sys.Net } {
+priv fn Seat.refuse_plain(mut s: Seat, status: u64, code: str, message: str) needs { std.sys.Net, std.sys.Poll } {
     let _ = s.refuse(ProblemFacts { code: code.clone(), status }, message, false)
 }
 
@@ -98,8 +123,9 @@ priv fn Seat.more(mut s: Seat, timeout_ns: u64) -> bool needs { std.sys.Net, std
         let left = less(until, std.sys.Clock.now())
         let r = s.watch.wait(left)
         if r.client { break }
-        // An idle upstream that wakes us has hung up, or has nothing to say that anybody asked for.
         if !r.upstream { return false }
+        // TLS 1.3 tickets and key updates can wake an otherwise idle connection.
+        if s.link.absorb_control() { continue }
         s.link.close(mut s.watch)
     }
     (std.sys.Net.recv_upto(s.client, mut s.rx, 65_536) catch { std.sys.IoError { .. } => 0 }) > 0
@@ -154,7 +180,7 @@ priv fn Seat.hear(mut s: Seat, plan: HttpPlan) -> Heard needs { std.sys.Net, std
     }
     let t0 = std.sys.Clock.now()
     let keep = !head.old && !head.lists("connection", "close")
-    .Whole(Request { ask: read_request(body.view_of()), head, body, at_ns: std.time.wall_ns(), t0, keep })
+    .Whole(Request { ask: read_request(body.view_of(), plan.max_loops > 0), head, body, at_ns: std.time.wall_ns(), t0, keep })
 }
 
 /// The request head as the upstream gets it.
@@ -226,12 +252,13 @@ priv fn Seat.ask(mut s: Seat, desk: Desk, o: Origin, r: Request, mut rx: std.byt
         // A connection from an earlier request may have died since. That shows before anything is sent.
         if s.link.is_open() {
             rx.clear()
-            if !(s.link.recv(mut rx) is .Blocked) { s.link.close(mut s.watch); rx.clear() }
+            let got = s.link.recv(mut rx)
+            if !idle_reusable(got, rx.len()) { s.link.close(mut s.watch); rx.clear() }
         }
         let reused = s.link.is_open()
         if !reused {
             let before = std.sys.Clock.now()
-            try { s.link.open(mut s.watch, o, s.tls)? } catch { NetFail { why } => fail fault(502, "upstream_unreachable", why) }
+            try { s.link.open(mut s.watch, o, s.tls, desk.routes)? } catch { NetFail { why } => fail fault(502, "upstream_unreachable", why) }
             // Reaching the upstream takes as long without a proxy.
             dialing += std.sys.Clock.now() - before
         }
@@ -282,7 +309,8 @@ priv fn Seat.relay(mut s: Seat, desk: Desk, r: Request, h: Head, mut rx: std.byt
     // HTTP/1.0 has no chunks: such a client gets the plain bytes and the end of the connection.
     let plain = r.head.old && framing == .Chunked
     let keep = r.keep && framing != .UntilClose && !plain
-    let reader = Reader.new(x.events, desk.plan.capture)
+    let cap = if x.events && desk.plan.recorder.log.is_empty() { 0 } else { desk.plan.capture }
+    let reader = Reader.new(x.events, cap)
     let track = Body.new(framing)
     let content = std.bytes.Bytes.with_capacity(16_384)
     let out = answer_head(h, framing, plain, keep)
@@ -324,7 +352,7 @@ priv fn Seat.relay(mut s: Seat, desk: Desk, r: Request, h: Head, mut rx: std.byt
     if reader.first_token_ns > 0 { x.ttft_ns = less(reader.first_token_ns, r.t0) }
     if !track.done { x.omitted = "the answer was cut off" } else if reader.over { x.omitted = "larger than the capture limit" }
     if x.error.is_empty() { x.error = reader.error.clone() }
-    x.kept = std.mem.replace(mut reader.kept, std.bytes.Bytes.new())
+    if !desk.plan.recorder.log.is_empty() { x.kept = std.mem.replace(mut reader.kept, std.bytes.Bytes.new()) }
     desk.settle(r, x, reader.tool)
     // Bytes behind the end of an answer belong to nobody.
     if !track.done || framing == .UntilClose || h.old || h.lists("connection", "close") || !rx.is_empty() { s.link.close(mut s.watch) }
@@ -334,21 +362,35 @@ priv fn Seat.relay(mut s: Seat, desk: Desk, r: Request, h: Head, mut rx: std.byt
 /// Tells the breaker how a request ended.
 priv fn Desk.settle(desk: Desk, r: Request, x: Exchange, asked_for_tool: bool) needs { std.sys.Clock } {
     if desk.plan.max_loops == 0 || x.error == "client_gone" { return }
-    let print = request_print(r.head.method, r.head.target, r.body.view_of())
     let bad = x.status == 0 || x.status >= 400 || !x.error.is_empty()
     let now = std.sys.Clock.now()
-    desk.breaker.with { mut b => if bad || asked_for_tool { b.note(print, now) } else { b.forget(print) } }
+    desk.breaker.with { mut b =>
+        if bad { b.note(r.whole_print, now) } else {
+            b.forget(r.whole_print)
+            b.note(r.ask.tool_print, now)
+            if asked_for_tool { b.note("a:${r.whole_print}", now) }
+            else { b.forget("a:${r.whole_print}") }
+        }
+    }
 }
 
-/// The breaker's word on a request: how often it came before, if that is too often.
-priv fn Desk.trip(desk: Desk, r: Request) -> Option<u64> needs { std.sys.Clock } {
+priv struct Trip { reason: str, repeats: u64 }
+
+/// Failed requests and successful turns asking for a tool have different remedies.
+priv fn Desk.trip(desk: Desk, mut r: Request) -> Option<Trip> needs { std.sys.Clock } {
     if desk.plan.max_loops == 0 { return .None }
     let now = std.sys.Clock.now()
-    let whole = request_print(r.head.method, r.head.target, r.body.view_of())
+    r.whole_print = request_print(r.head.method, r.head.target, r.body.view_of())
     desk.breaker.with { mut b =>
-        let hit: Option<u64> = .None
-        for print in [whole, r.ask.tool_print.clone()] { if b.is_open(print, now) { hit = .Some(b.count(print, now)) } }
-        if hit.is_some() { b.trips += 1 } else { b.note(r.ask.tool_print, now) }
+        let hit: Option<Trip> = .None
+        for print in [r.whole_print.clone(), r.ask.tool_print.clone(), "a:${r.whole_print}"] {
+            if b.is_open(print, now) {
+                let reason = if print == r.whole_print { "request_failure" } else { "tool_loop" }
+                hit = .Some(Trip { reason, repeats: b.count(print, now) })
+                b.trips += 1
+                break
+            }
+        }
         hit
     }
 }
@@ -359,14 +401,19 @@ priv fn Desk.report(desk: Desk, move x: Exchange) {
     let _ = desk.outbox.send(Note.Web(move x))
 }
 
-priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, repeats: u64, mut x: Exchange) needs { std.sys.Net, std.sys.Clock } {
+priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, trip: Trip, mut x: Exchange) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let window = desk.plan.window_ns / NS_PER_S
-    let what = if r.ask.tool.is_empty() { "The same request failed" } else { "The tool '${r.ask.tool}' was called with the same input and the same result" }
+    let repeats = trip.repeats
+    let failure = trip.reason == "request_failure"
+    let tool = if failure { "" } else { clean_text(r.ask.tool) }
+    let what = if failure { "The same upstream request failed" } else if tool.is_empty() { "The same request led to a tool call" }
+        else { "The tool '$tool' was called with the same input and the same result" }
+    let advice = if failure { "Check the upstream response before retrying." } else { "Change the approach before you try again." }
     x.status = desk.plan.loop_status
     x.error = "loop_detected"
     x.tripped = true
-    let facts = ProblemFacts { code: "loop_detected", status: x.status, tool: clean_text(r.ask.tool), repeats, window_s: window, retry_after_s: window }
-    x.kept = s.refuse(facts, "bproxy circuit breaker: $what $repeats times within $window s. Nothing was sent to the provider. Change the approach before you try again.", r.keep)
+    let facts = ProblemFacts { code: "loop_detected", status: x.status, reason: trip.reason.clone(), tool, repeats, window_s: window, retry_after_s: window }
+    x.kept = s.refuse(facts, "bproxy circuit breaker: $what $repeats times within $window s. Nothing was sent to the provider. $advice", r.keep)
     x.res_bytes = x.kept.len()
     x.elapsed_ns = std.sys.Clock.now() - r.t0
 }
@@ -382,10 +429,10 @@ priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.
         provider: if desk.plan.provider.is_empty() { provider_of(host, r.head.target) } else { desk.plan.provider.clone() },
     }
     let keep = r.keep
-    if desk.trip(r) is .Some(repeats) {
-        s.refuse_loop(desk, r, repeats, mut x)
+    if desk.trip(mut r) is .Some(trip) {
+        s.refuse_loop(desk, r, trip, mut x)
     } else if desk.replaying {
-        keep = s.replay(desk.cassette, r, mut x)
+        keep = s.replay(desk.cassette, r, !desk.plan.recorder.log.is_empty(), mut x)
     } else if desk.plan.origin is .Some(o) {
         let rx = std.bytes.Bytes.with_capacity(16_384)
         match try s.ask(desk, o, r, mut rx, mut x) {
@@ -401,13 +448,13 @@ priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.
         }
     }
     // Last, so that nothing above waits for the recorder.
-    x.request = r.body.into_vec()
+    if !desk.plan.recorder.log.is_empty() { x.request = r.body.into_vec() } else { x.kept = std.bytes.Bytes.new() }
     desk.report(move x)
     keep
 }
 
 /// Answers from the cassette. Nothing leaves this machine.
-priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, mut x: Exchange) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, logging: bool, mut x: Exchange) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let key = cassette_key(r.head.method, r.head.target, r.body.view_of())
     x.replayed = true
     let take: Option<Record> = tape.with { mut c => if c.play(key) is .Some(at) { .Some(c.takes[at].clone()) } else { .None } }
@@ -424,7 +471,7 @@ priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, mut x: Excha
         x.ttft_ns = std.sys.Clock.now() - r.t0
         x.elapsed_ns = x.ttft_ns
         x.res_bytes = body.len()
-        x.kept = std.bytes.Bytes.from_vec(body.clone())
+        if logging { x.kept = std.bytes.Bytes.from_vec(body.clone()) }
         return sent && r.keep
     }
     let why = if found is .Err(w) { w.clone() } else { missing }
@@ -467,10 +514,11 @@ priv fn replay_answer(t: Record, body: [u8], r: Request) -> std.bytes.Bytes {
 /// Serves one client until it leaves.
 pub fn serve(desk: Desk, move client: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
     defer { let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel) }
+    if (try std.sys.Net.set_nonblocking(client, true)).is_err() { std.sys.Net.close_quiet(move client); return }
     let opened = try Watch.open(client)
     let .Ok(watch) = move opened else { std.sys.Net.close_quiet(move client); return }
     let s = Seat { client: move client, rx: std.bytes.Bytes.with_capacity(16_384), link: Link {}, watch: move watch, tls: desk.tls_client() }
-    while s.turn(desk) {}
+    while !std.tasks.scope_cancelled() && s.turn(desk) {}
     s.link.close(mut s.watch)
     s.watch.close()
     let Seat { client: fd, rx: _, link, watch: _, tls: secure_client } = move s

@@ -1,6 +1,6 @@
 Package {
     name: "bproxy"
-    version: "1.0.0"
+    version: "1.0.1"
     toolchain: "0.0.26"
     entry: "bproxy.main"
     src: "src"

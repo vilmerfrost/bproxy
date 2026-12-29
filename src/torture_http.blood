@@ -143,7 +143,10 @@ pub fn check_secrets(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net
     let split = fetch(p.port, "POST", "/v1/split-secret", heads, OPENING)?
     need(split.text().contains("i03-splitSEC"), "the client did not get the real stream")?
     let _ = fetch(p.port, "POST", "/v1/not-json", "", "ghp_plainSECRETaaaaaaaaaaaaaaaaaaaaaa1\r\nsk-ant-plainSECRETaaaaaaa")?
-    let all = wait_records(log, 4)?
+    let switched = fetch(p.port, "POST", "/v1/switched", "", OPENING)?
+    need(switched.text().contains("switchSECRET"), "the field switch changed on the wire")?
+    let all = wait_records(log, 5)?
+    need(all[4].redacted && all[4].body.is_none() && !read_file(log)?.contains("switchSECRET"), "a split token survived the field switch")?
     u.seen.with { mut s => for h in s.heads { if h.contains("/v1/leaky") && !h.contains("headSECRETbbbb") { s.hangups = 99 } } }
     need(u.hangups() != 99, "the upstream did not get the real key")?
     let size = scan(log)? + scan(quota)?
@@ -154,7 +157,7 @@ pub fn check_secrets(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net
     need(kept.contains("\"input_tokens\":3") && kept.contains(MARK) && kept.contains(" now"), "redaction took more than the secret: $kept")?
     need((all[0].request ?? "").contains("\"role\":\"user\""), "the request was not kept")?
     need((std.sys.Fs.lstat(log) catch { e => fail flaw_io("no log", e) }).mode.to_u32() & 511 == 384, "others can read the log")?
-    "22 planted secrets in heads, queries, bodies, streams and split over events: 0 in $size bytes on disk, all delivered"
+    "23 planted secrets in heads, queries, bodies, streams and split over events: 0 in $size bytes on disk, all delivered"
 }
 
 @derive(std.Json)
@@ -212,6 +215,10 @@ pub fn check_damage(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net,
     need(all[0].output_tokens == 6 && all[0].input_tokens == 0, "nonsense was counted: ${all[0].input_tokens} ${all[0].output_tokens}")?
     need(!all[1].ok && all[1].input_tokens == 5 && !all[1].body_omitted.is_empty(), "the cut stream counts as whole")?
     need(!all[2].ok && all[2].status == 0 || all[2].error == "upstream_broke_off", "the hang-up is not in the log")?
+    for path in ["/v1/conflict", "/v1/invalid-reason"] {
+        let rejected = fetch(p.port, "GET", path, "", "")?
+        need(rejected.status == 502 && rejected.text().contains("bad_answer") && !rejected.head.contains("Injected"), "ambiguous upstream head passed through")?
+    }
     let fine = fetch(p.port, "POST", "/v1/messages", "", "{}")?
     same_count("the request after that", fine.status, 200)?
     "invalid JSON, invalid UTF-8, a 1.3 MB event, a cut stream and a hang-up: passed on as they were, proxy alive"
@@ -249,6 +256,16 @@ pub fn check_breaker(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net
     let trips: u64 = 0
     for r in wait_records(log, 36)? { if r.loop_tripped { trips += 1 } }
     same_count("trips in the log", trips, 2)?
+    need(stopped.text().contains("\"reason\":\"tool_loop\""), "the tool trip has the wrong reason")?
+    let outage = stuck("outage", 1)
+    for _ in 0..6 { same_count("provider outage", fetch(p.port, "POST", "/v1/broken", "", outage)?.status, 500)? }
+    let failure = fetch(p.port, "POST", "/v1/broken", "", outage)?
+    need(failure.status == 508 && failure.text().contains("\"reason\":\"request_failure\"") && !failure.text().contains("run_tests"), "a provider outage blamed the tool")?
+    same_count("tool after outage", fetch(p.port, "POST", "/v1/messages", "", outage)?.status, 200)?
+    let _ = wait_records(log, 44)?
+    let loops = l.run(["inspect", log.clone(), "--loops-only", "--tool", "run_tests", "--json"], "", [])?
+    let rows = std.json.decode_bytes<Vec<Line>>(loops.out) catch { _ => fail Flaw { why: "invalid filtered report" } }
+    need(rows.len() == 2 && rows[0].loop_tripped && rows[1].loop_tripped, "tool or loop filter changed record selection")?
     let mild = l.serve(["--upstream", u.url(), "--max-loops", "2", "--loop-status", "429", "--loop-window", "1"])?
     defer Running.kill(move mild)
     for _ in 0..2 { let _ = fetch(mild.port, "POST", "/v1/broken", "", "{}")? }
@@ -367,12 +384,12 @@ pub fn check_shutdown(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Ne
     let p = l.serve(["--upstream", u.url(), "--log", log.clone()])?
     let port = p.port
     let pid = p.child.pid().to_u64()
+    // Hold both sockets until after the process has exited. EOF must not help shutdown.
+    let idle = Client.connect(port) catch { e => { Running.kill(move p); fail e } }
+    defer Client.close(move idle)
+    let stuck_one = Client.connect(port) catch { e => { Running.kill(move p); fail e } }
+    defer Client.close(move stuck_one)
     let failed: Option<Flaw> = try {
-        // One client that idles, one that never reads its 64 MiB, one in the middle of a stream.
-        let idle = Client.connect(port)?
-        defer Client.close(move idle)
-        let stuck_one = Client.connect(port)?
-        defer Client.close(move stuck_one)
         stuck_one.send(request("GET", "/v1/big", "", "").view_of())?
         let busy = Client.connect(port)?
         defer Client.close(move busy)
@@ -383,7 +400,7 @@ pub fn check_shutdown(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Ne
         need(r.whole && r.text().contains("message_stop"), "the stream was cut off by the shutdown")?
         .None
     } catch { e => .Some(e) }
-    let (ended, took) = Running.stop(move p)?
+    let (ended, took) = Running.wait_stopped(move p)?
     if failed is .Some(f) { fail f.clone() }
     need(ended is .Code { code } && code == 0, "bproxy did not end with 0")?
     need(took < 4 * NS_PER_S, "the shutdown took ${ms_of(took)} ms")?
@@ -467,6 +484,8 @@ pub fn check_refusals(l: Lab) -> str needs { std.sys.Net, std.os.Libc, std.sys.P
         (["http", "--bogus"], "--bogus"), (["stats", "--bogus"], "--bogus"), (["stats", "-x"], "-x"),
         (["http", "--bogus", "--help"], "--bogus"), (["--version", "--bogus"], "--bogus"),
         (["http", "--log", "--upstream"], "--log"), (["mcp", "--log", "--"], "--log"),
+        (["inspect", "log", "--record", "0"], "--record"), (["inspect", "log", "--tool"], "--tool"),
+        (["http", "--ready-file"], "--ready-file"), (["http", "--upstream", "http://x", "--ready-file", twice.clone(), "--log", twice.clone()], "--ready-file"),
         (["inspect", "--limit="], "--limit"), (["http", "--upstream", ""], "--upstream"),
         (["stats", ""], "log"), (["inspect"], "log"), (["mcp", "--", ""], "COMMAND"),
     ]
@@ -508,6 +527,12 @@ pub fn check_reports(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net
     try { std.sys.Fs.write_atomic(log, "$text{\"v\":1,\"kind\":\"ht")? } catch { e => fail flaw_io("cannot write", e) }
     let s = std.json.decode_bytes<Stats>(l.run(["stats", log.clone(), "--json"], "", [])?.out) catch { _ => fail Flaw { why: "stats --json is no JSON" } }
     same("stats", "${s.calls} ${s.errors} ${s.loop_trips} ${s.status_429} ${s.input_tokens} ${s.output_tokens} ${s.cached_tokens} ${s.total_tokens} ${s.bad_lines}", "6 3 1 2 33 21 300 354 1")?
+    need(s.error_counts.lookup("429") == .Some(2) && s.error_counts.lookup("loop_detected") == .Some(1), "error counts disagree")?
+    need(s.models.get_view("claude-sample-1") is .Some(m) && m.calls == 3 && m.total_tokens == 354, "model totals disagree")?
+    let item = l.run(["inspect", log.clone(), "--record", "4", "--errors-only", "--json"], "", [])?
+    let detail = std.json.decode_bytes<Detail>(item.out) catch { _ => fail Flaw { why: "bad record preview" } }
+    need(detail.n == 4 && (detail.body ?? "").contains("slow down") && !detail.ratelimit.is_empty() && !detail.headers.is_empty(), "incomplete record preview")?
+    need(l.run(["inspect", log.clone(), "--record", "7"], "", [])?.code() == 1, "a missing record succeeded")?
     let lines = std.json.decode_bytes<Vec<Line>>(l.run(["inspect", log.clone(), "--errors-only", "--limit", "2", "--json"], "", [])?.out) catch { _ => fail Flaw { why: "inspect --json is no JSON" } }
     need(lines.len() == 2 && lines[1].loop_tripped && lines[1].n == 6 && lines[0].status == 429, "inspect shows the wrong records")?
     let plain = l.run(["inspect", log.clone()], "", [])?
@@ -515,4 +540,38 @@ pub fn check_reports(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net
     let d = l.run(["doctor"], "", [])?
     need(d.code() == 0 && d.out.contains("ok"), "doctor: ${d.out}")?
     "stats and inspect agree with what was sent, a cut last line is counted and skipped"
+}
+
+pub fn check_launch(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let path = l.path("ready.json")
+    let quota = l.path("quota.json")
+    let bad = l.run(["http", "--listen", "0", "--upstream", u.url(), "--ready-file", path.clone(), "--quota-out", l.path("missing/q")], "", [])?
+    need(bad.code() == 1 && bad.err.contains("--quota-out") && !bad.err.contains("listening on") && (try std.sys.Fs.exists(path)) is .Ok(false), "bad quota path reported ready")?
+    let busy = l.run(["http", "--listen", "${u.port}", "--upstream", u.url()], "", [])?
+    need(busy.code() == 1 && busy.err.contains("--listen 127.0.0.1:0"), "no free-port hint: ${busy.err}")?
+    try { std.sys.Fs.write_atomic(quota, "previous")? } catch { e => fail flaw_io("cannot seed quota", e) }
+    let p = l.serve(["--upstream", "http://localhost:${u.port}", "--ready-file", path.clone(), "--quota-out", quota.clone(), "--max-loops", "0"])?
+    defer Running.kill(move p)
+    let ready = std.json.decode_bytes<Listening>(read_file(path)?) catch { _ => fail Flaw { why: "invalid ready file" } }
+    same("published address", ready.listen, "http://127.0.0.1:${p.port}")?
+    need(ready.pid == p.child.pid() && read_file(quota)? == "previous", "incorrect pid or startup overwrote the quota")?
+    let st = std.sys.Fs.stat(path) catch { e => fail flaw_io("missing receipt", e) }
+    need(st.mode.to_u32() & 511 == 384, "others can read the receipt")?
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"messages\":[{\"role\":\"user\",\"content\":\"")
+    for _ in 0..131_072 { body.push_str("0123456789abcdef") }
+    body.push_str("\"}],\"model\":\"late\"}")
+    for _ in 0..2 {
+        let r = fetch(p.port, "POST", "/v1/fast", "", body.view_of())?
+        need(r.status == 200 && r.whole, "large request lost on reconnect")?
+    }
+    let r = fetch(p.port, "POST", "/v1/messages/stream", "", OPENING)?
+    need(r.whole && r.text().contains("message_stop"), "stream lost with quota only")?
+    for _ in 0..500 {
+        if (try read_quota(quota)) is .Ok(q) && q.burn_tokens_per_min > 0.0 && q.headroom_pct == 25.0 {
+            return "private ready file, busy port, invalid quota path, two 2 MiB uploads and quota-only SSE"
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail Flaw { why: "the quota-only stream lost its usage" }
 }

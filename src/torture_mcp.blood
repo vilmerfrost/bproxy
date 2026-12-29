@@ -202,3 +202,16 @@ pub fn check_mcp_off(l: Lab) -> str needs { std.sys.Fs, std.sys.Process, std.sys
     need(times_in(off.out, "no such file") == 9, "turned off, the breaker still works")?
     "same bytes, same exit status, no log, no breaker"
 }
+
+/// A message larger than a pipe must drain in order without losing the following call or EOF.
+pub fn check_pressure(l: Lab) -> str needs { std.sys.Process, std.sys.Env } fails { Flaw } {
+    let payload = std.bytes.Bytes.new()
+    for _ in 0..262_144 { payload.push_str("0123456789abcdef") }
+    let line = call(1, "echo", "{\"data\":\"${payload.into_str_lossy()}\"}")
+    let input = script([line, call(2, "count", "{}")], false)
+    let direct = l.run(["mock-mcp"], input.view_of(), [])?
+    let run = l.run(["mcp", "--", l.program.clone(), "mock-mcp", "--delay-ms", "350"], input.view_of(), [])?
+    need(run.code() == 0 && direct.code() == 0 && direct.out.len() > 4_194_304 && direct.out.contains("call 2"), "the slow server did not finish")?
+    need(run.out == direct.out, "the slow server received different bytes")?
+    "4 MiB plus a second call and EOF, byte-for-byte, with a stalled child and no log"
+}

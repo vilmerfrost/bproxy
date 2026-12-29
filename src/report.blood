@@ -2,11 +2,47 @@ namespace bproxy
 
 // `bproxy stats` and `bproxy inspect`: what a log says, short enough for an agent to read.
 
+/// Unknown fields are skipped in place. Body and header sizes do not affect decoding allocations.
+@derive(std.Json)
+pub struct RecordMeta {
+    pub kind: str = "",
+    pub ts: str = "",
+    pub ts_ms: i64 = 0,
+    pub method: str = "",
+    pub target: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub tool: str = "",
+    pub status: u64 = 0,
+    pub ok: bool = false,
+    pub error: str = "",
+    pub stream: bool = false,
+    pub ttft_ms: Option<f64> = .None,
+    pub elapsed_ms: f64 = 0.0,
+    pub overhead_us: u64 = 0,
+    pub req_bytes: u64 = 0,
+    pub res_bytes: u64 = 0,
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cached_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub loop_tripped: bool = false,
+    pub replayed: bool = false,
+    pub redacted: bool = false,
+    @std.Json(omit_empty) pub from: str = "",
+}
+
+@derive(Copy, std.Json)
+pub struct ModelTotals { pub calls: u64 = 0, pub total_tokens: u64 = 0 }
+
 @derive(std.Json)
 pub struct Spot { pub name: str, pub calls: u64, pub errors: u64, pub p50_ms: f64, pub p95_ms: f64 }
 
 @derive(std.Json)
 pub struct Stats {
+    pub error_counts: Map<str, u64> = Map.new<str, u64>(),
+    pub models: Map<str, ModelTotals> = Map.new<str, ModelTotals>(),
     pub calls: u64 = 0,
     pub http_calls: u64 = 0,
     pub mcp_calls: u64 = 0,
@@ -22,6 +58,7 @@ pub struct Stats {
     pub input_tokens: u64 = 0,
     pub output_tokens: u64 = 0,
     pub cached_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
     pub total_tokens: u64 = 0,
     pub burn_tokens_per_min: f64 = 0.0,
     pub loop_trips: u64 = 0,
@@ -53,16 +90,42 @@ pub struct Counter {
 pub fn Counter.new() -> Counter { Counter { spots: std.OrderedMap.new<str, Tally>() } }
 
 /// `POST /v1/messages` or `tools/call read_file`. A query would make every call its own endpoint.
-pub fn spot_name(r: Record) -> str {
+pub fn spot_name(r: RecordMeta) -> str {
     let end = std.bytes.find_byte(r.target, 0, r.target.len(), '?')
     if r.target.is_empty() { r.method.clone() } else { "${r.method} ${r.target[0..end]}" }
 }
 
-pub fn Counter.add(mut c: Counter, r: Record) {
+/// Keep arbitrary error messages out of the map and give each failed call one bucket.
+fn error_code(r: RecordMeta) -> str {
+    if r.loop_tripped { return "loop_detected" }
+    if r.status >= 400 { return "${r.status}" }
+    if r.error.is_empty() || r.error.len() > 40 { return "other" }
+    for i in 0..r.error.len() {
+        let b = r.error.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return "other" }
+    }
+    clean_text(r.error)
+}
+
+pub fn Counter.add(mut c: Counter, r: RecordMeta) {
     if r.kind == "mcp" && r.from != "exchange" { c.stats.messages += 1; return }
     c.stats.calls += 1
     if r.kind == "mcp" { c.stats.mcp_calls += 1 } else { c.stats.http_calls += 1 }
-    if !r.ok { c.stats.errors += 1 }
+    if !r.ok {
+        c.stats.errors += 1
+        let key = error_code(r)
+        if c.stats.error_counts.len() >= 8 && !c.stats.error_counts.contains(key) { key = "other" }
+        let count = c.stats.error_counts.remove(key) ?? 0
+        c.stats.error_counts.insert(key, count + 1)
+    }
+    if !r.model.is_empty() {
+        let key = clip(clean_text(r.model), 64)
+        if c.stats.models.len() >= 4 && !c.stats.models.contains(key) { key = "other" }
+        let model = c.stats.models.remove(key) ?? ModelTotals {}
+        model.calls += 1
+        if !r.replayed && !r.loop_tripped { model.total_tokens += r.total_tokens }
+        c.stats.models.insert(key, model)
+    }
     if r.loop_tripped { c.stats.loop_trips += 1 }
     // Our own answers say nothing about the provider.
     if r.status == 429 && !r.loop_tripped { c.stats.status_429 += 1 }
@@ -77,6 +140,7 @@ pub fn Counter.add(mut c: Counter, r: Record) {
         c.stats.input_tokens += r.input_tokens
         c.stats.output_tokens += r.output_tokens
         c.stats.cached_tokens += r.cached_tokens
+        c.stats.cache_write_tokens += r.cache_write_tokens
         c.stats.total_tokens += r.total_tokens
     }
     c.times.push(r.elapsed_ms)
@@ -121,7 +185,8 @@ pub fn stats_text(s: Stats) -> str {
     let out = "calls ${s.calls} (http ${s.http_calls}, mcp ${s.mcp_calls}), errors ${s.errors}, loops broken ${s.loop_trips}, 429s ${s.status_429}\n"
     out.push("latency p50 ${s.p50_ms} ms, p95 ${s.p95_ms} ms; added by bproxy p50 ${s.overhead_p50_us} us, p95 ${s.overhead_p95_us} us\n")
     if s.ttft_p50_ms is .Some(a) && s.ttft_p95_ms is .Some(b) { out.push("first token p50 $a ms, p95 $b ms\n") }
-    out.push("tokens ${s.total_tokens} (in ${s.input_tokens}, out ${s.output_tokens}, cached ${s.cached_tokens}), burn ${s.burn_tokens_per_min} per minute\n")
+    let writes = if s.cache_write_tokens > 0 { ", cache writes ${s.cache_write_tokens}" } else { "" }
+    out.push("tokens ${s.total_tokens} (in ${s.input_tokens}, out ${s.output_tokens}, cached ${s.cached_tokens}$writes), burn ${s.burn_tokens_per_min} per minute\n")
     if s.replayed > 0 { out.push("replayed ${s.replayed}\n") }
     if s.bad_lines > 0 { out.push("lines that are no records ${s.bad_lines}\n") }
     for spot in s.slowest { out.push("  ${spot.p95_ms} ms p95  ${spot.calls} calls  ${spot.errors} errors  ${spot.name}\n") }
@@ -136,7 +201,7 @@ pub struct Line {
     pub replayed: bool, pub redacted: bool,
 }
 
-pub fn line_of(n: u64, r: Record) -> Line {
+pub fn line_of(n: u64, r: RecordMeta) -> Line {
     Line {
         n, ts: r.ts.clone(), kind: r.kind.clone(), call: clip(spot_name(r), 160), status: r.status, ok: r.ok, error: clip(r.error, 200), model: r.model.clone(),
         tool: r.tool.clone(), elapsed_ms: r.elapsed_ms, ttft_ms: r.ttft_ms, total_tokens: r.total_tokens, req_bytes: r.req_bytes, res_bytes: r.res_bytes,
@@ -164,20 +229,100 @@ pub fn line_text(l: Line) -> str {
 
 pub fn stats_of(path: str) -> Stats needs { std.sys.Fs } fails { Trouble } {
     let c = Counter.new()
-    let bad = read_log(path) { r => c.add(r) }?
+    let bad = read_meta(path) { r, _ => c.add(r); Row.Next }?
     c.sum(bad)
 }
 
+fn read_meta(path: str, each: (RecordMeta, [u8]) -> Row) -> u64 needs { std.sys.Fs } fails { Trouble } {
+    read_lines(path) { line =>
+        match try std.json.decode_bytes<RecordMeta>(line) {
+            .Ok(r) if r.kind == "http" || r.kind == "mcp" => each(r, line),
+            .Ok(_) | .Err(_) => Row.Bad,
+        }
+    }?
+}
+
+pub struct Filter { pub tool: str = "", pub loops: bool = false, pub errors: bool = false }
+
+fn Filter.accepts(f: Filter, r: RecordMeta) -> bool {
+    (f.tool.is_empty() || r.tool == f.tool) && (!f.loops || r.loop_tripped)
+        && (!f.errors || (!r.ok && (r.kind == "http" || r.from == "exchange")))
+}
+
 /// The last `limit` records, oldest first.
-pub fn inspect(path: str, limit: u64, errors_only: bool) -> Vec<Line> needs { std.sys.Fs } fails { Trouble } {
+pub fn inspect(path: str, limit: u64, filter: Filter) -> Vec<Line> needs { std.sys.Fs } fails { Trouble } {
     let lines: Vec<Line> = []
     let n: u64 = 0
-    let _ = read_log(path) { r =>
+    let _ = read_meta(path) { r, _ =>
         n += 1
-        if !errors_only || !r.ok && (r.kind == "http" || r.from == "exchange") {
+        if filter.accepts(r) {
             lines.push(line_of(n, r))
             if lines.len() >= limit * 2 { lines = lines.slice(lines.len() - limit, lines.len()) }
         }
+        Row.Next
     }?
     if lines.len() > limit { lines.slice(lines.len() - limit, lines.len()) } else { lines }
+}
+
+@derive(std.Json)
+pub struct Detail {
+    pub n: u64,
+    pub metadata: RecordMeta,
+    pub headers: Vec<Header> = [],
+    pub ratelimit: Vec<Header> = [],
+    pub headers_omitted: u64 = 0,
+    pub body_omitted: str = "",
+    pub body: Option<str> = .None,
+    pub request: Option<str> = .None,
+    pub body_truncated: bool = false,
+    pub request_truncated: bool = false,
+}
+
+/// Scrub before clipping, including records from older versions.
+priv fn preview(text: str, events: bool, mut truncated: bool) -> str {
+    let .Some(c) = clean_body(text, events) else { return MARK.clone() }
+    let plain = c.out.into_str_lossy()
+    truncated = plain.len() > 4096
+    clip(plain, 4096)
+}
+
+fn preview_headers(headers: Vec<Header>, mut omitted: u64) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let left: u64 = 2048
+    for h in headers {
+        if h.name.len() + h.value.len() + 16 > left { omitted += 1; continue }
+        left -= h.name.len() + h.value.len() + 16
+        out.push(Header { name: clean_text(h.name), value: if is_secret_header(h.name) { MARK.clone() } else { clean_text(h.value) } })
+    }
+    out
+}
+
+pub fn inspect_one(path: str, n: u64, filter: Filter) -> Detail needs { std.sys.Fs } fails { Trouble } {
+    let seen: u64 = 0
+    let result: Option<Detail> = .None
+    let _ = read_meta(path) { meta, line =>
+        seen += 1
+        if seen != n { Row.Next } else {
+            if filter.accepts(meta) && (try std.json.decode_bytes<Record>(line)) is .Ok(r) {
+                let d = Detail { n, metadata: meta.clone(), body_omitted: clip(clean_text(r.body_omitted), 200) }
+                d.metadata.target = clip(clean_text(meta.target), 256)
+                d.metadata.error = clip(clean_text(meta.error), 512)
+                d.metadata.tool = clip(clean_text(meta.tool), 128)
+                d.metadata.model = clip(clean_text(meta.model), 128)
+                d.metadata.method = clip(clean_text(meta.method), 128)
+                d.metadata.provider = clip(clean_text(meta.provider), 128)
+                d.metadata.ts = clip(clean_text(meta.ts), 64)
+                d.metadata.from = clip(clean_text(meta.from), 64)
+                d.headers = preview_headers(r.headers, mut d.headers_omitted)
+                d.ratelimit = preview_headers(r.ratelimit, mut d.headers_omitted)
+                if r.body is .Some(body) { d.body = .Some(preview(body, r.stream, mut d.body_truncated)) }
+                if r.body_base64.is_some() { d.body_omitted = "binary body" }
+                if r.request is .Some(request) { d.request = .Some(preview(request, false, mut d.request_truncated)) }
+                result = .Some(move d)
+            }
+            Row.Stop
+        }
+    }?
+    let .Some(d) = move result else { fail Trouble { why: "no matching record #$n" } }
+    d
 }

@@ -20,7 +20,7 @@ pub fn Impostor.close(move i: Impostor) needs { std.sys.Net } {
 }
 
 /// A certificate for this address, signed by an authority nobody has heard of.
-priv fn forge(now: std.time.Timestamp) -> tls.TlsServer fails { Flaw } {
+priv fn forge(now: std.time.Timestamp, mut anchor: Vec<u8>) -> tls.TlsServer fails { Flaw } {
     let ca_key: [u8; 32] = [7u8; 32]
     let leaf_key: [u8; 32] = [9u8; 32]
     let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000 }, not_after: std.time.Timestamp { ns: now.ns + 3_600_000_000_000 } }
@@ -29,7 +29,8 @@ priv fn forge(now: std.time.Timestamp) -> tls.TlsServer fails { Flaw } {
         let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca, ca_key, leaf_key, [2u8; 16])?
         let chain = std.bytes.Bytes.new()
         chain.push_bytes(tls.cert_pem(leaf))
-        chain.push_bytes(tls.cert_pem(ca))
+        anchor = tls.cert_pem(ca)
+        chain.push_bytes(anchor)
         (chain.into_vec(), tls.p256_pkcs8_pem(leaf_key)?)
     } catch { _ => fail Flaw { why: "cannot make the certificate of the impostor" } }
     try {
@@ -64,7 +65,8 @@ priv fn Impostor.greet(i: Impostor, server: tls.TlsServer, move fd: std.os.Fd) n
 }
 
 pub fn Impostor.work(i: Impostor) needs { std.sys.Net, std.sys.Clock } fails { Flaw } {
-    let server = forge(std.sys.Clock.wall())?
+    let unused: Vec<u8> = []
+    let server = forge(std.sys.Clock.wall(), mut unused)?
     defer tls.TlsServer.close(move server)
     while !i.stop.load(std.sync.Ordering.Acquire) {
         match try std.sys.Net.accept(i.listener) {
@@ -72,4 +74,105 @@ pub fn Impostor.work(i: Impostor) needs { std.sys.Net, std.sys.Clock } fails { F
             .Err(_) => std.time.sleep(std.time.millis(1)),
         }
     }
+}
+
+/// A local test peer. Send a KeyUpdate after the first upload and expect more on the same socket.
+priv fn rotation_peer(server: tls.TlsServer, move fd: std.os.Fd) -> bool needs { std.sys.Net, std.os.Libc, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move fd)
+    let seed: [u8; 32] = [0u8; 32]
+    let .Ok(random) = try std.sys.Random.bytes(32) else { return false }
+    for i in 0..32 { seed[i] = random[i] }
+    let hs = server.handshake(seed)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    loop {
+        if (std.sys.read_fd_within(fd.borrow().raw_fd(), "test peer", mut rx, 5 * NS_PER_S, false) catch { std.sys.IoError { .. } => 0 }) == 0 {
+            let _ = tls.ServerHandshake.abort(move hs)
+            return false
+        }
+        match try tls.ServerHandshake.step(move hs, mut rx, mut tx) {
+            .Err(_) => return false,
+            .Ok(.NeedMore { hs: next }) => {
+                if (try std.sys.Net.send(fd, tx.view_of())).is_err() { let _ = tls.ServerHandshake.abort(move next); return false }
+                tx.clear()
+                hs = move next
+            },
+            .Ok(.Established { session, .. }) => {
+                defer tls.Session.abort(move session)
+                let plain = std.bytes.Bytes.new()
+                let rotated = false
+                while plain.len() < 262_150 {
+                    match try session.open(mut rx, mut plain, mut tx) {
+                        .Ok(.NeedMore) => {
+                            if (std.sys.read_fd_within(fd.borrow().raw_fd(), "test peer", mut rx, 5 * NS_PER_S, false) catch { std.sys.IoError { .. } => 0 }) == 0 { return false }
+                        },
+                        .Ok(.Handled) | .Ok(.Data) => {},
+                        .Ok(.PeerClosed) | .Err(_) => return false,
+                    }
+                    if !rotated && plain.len() == 262_146 {
+                        if session.update_keys(.Requested, mut tx).is_err() || (try std.sys.Net.send(fd, tx.view_of())).is_err() { return false }
+                        tx.clear()
+                        rotated = true
+                    }
+                }
+                let expected = std.bytes.Bytes.new()
+                expected.push_str("hi")
+                expected.push_bytes(std.bytes.Bytes.zeroed(262_144).view_of())
+                expected.push_str("next")
+                return rotated && plain.view_of() == expected.view_of()
+            },
+        }
+    }
+}
+
+priv fn rotation_client(i: Impostor, anchor: Vec<u8>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random }
+{
+    let .Ok(roots) = try tls.TrustStore.from_pem(anchor) else { return false }
+    let .Ok(name) = try tls.ServerName.parse("127.0.0.1") else { return false }
+    let .Ok(origin) = try parse_origin("https://127.0.0.1:${i.port}") else { return false }
+    let client: Option<tls.Client> = .Some(tls.Client.from_shared(name, std.sync.Shared.new<tls.TrustStore>(move roots), ["http/1.1"], []))
+    defer { match move client { .Some(c) => tls.Client.close(move c), .None => () } }
+    let .Ok(w) = try Watch.open(i.listener) else { return false }
+    defer w.close()
+    w.listen_client(false)
+    let routes = Mutex.new(Routes {})
+    defer { let _ = Mutex.into_inner(move routes) }
+    let link = Link {}
+    let ok = try {
+        link.open(mut w, origin, client, routes)?
+        let upload = std.bytes.Bytes.zeroed(262_144)
+        link.send(mut w, "hi", upload.view_of(), 5 * NS_PER_S)?
+        w.wait(5 * NS_PER_S).upstream && link.absorb_control() && (try link.send(mut w, "", "next", 5 * NS_PER_S)).is_ok()
+    }
+    link.close(mut w)
+    let Link { plain, secure } = move link
+    match move plain { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () }
+    match move secure { .Some(s) => tls.io.Stream.close(move s), .None => () }
+    ok is .Ok(true)
+}
+
+pub fn check_rotation() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.tasks.Tasks } fails { Flaw } {
+    let i = Impostor.open()?
+    defer Impostor.close(move i)
+    let anchor: Vec<u8> = []
+    let server = forge(std.sys.Clock.wall(), mut anchor)?
+    defer tls.TlsServer.close(move server)
+    let passed = false
+    scope {
+        let client = fork { rotation_client(i, anchor) }
+        let until = std.sys.Clock.now() + 5 * NS_PER_S
+        while std.sys.Clock.now() < until {
+            if (try std.sys.Net.accept(i.listener)) is .Ok(fd) {
+                tolerate(try std.sys.Net.set_nonblocking(fd, false))
+                passed = rotation_peer(server, move fd)
+                break
+            }
+            if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+        }
+        let sent = std.tasks.Task.join_ok(move client)
+        passed = passed && sent
+    }
+    need(passed, "the TLS upload or the next write after KeyUpdate failed")?
+    "256 KiB upload, idle KeyUpdate and second write on one TLS session"
 }

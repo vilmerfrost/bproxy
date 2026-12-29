@@ -67,10 +67,11 @@ test "chunks may be cut anywhere" {
 }
 
 test "tokens are found by their shape, words are left alone" {
+    let sample_id = "SECRET0123456789"
     for (dirty, clean) in [
         ("a sk-ant-api03-abcdefgh b", "a [REDACTED] b"), ("x\\nsk-abcdefgh12", "x\\n[REDACTED]"), ("(ghp_abcdefghij)", "([REDACTED])"),
         ("Bearer abcdef123456", "Bearer [REDACTED]"), ("bearer tokens are safe", "bearer tokens are safe"), ("task-force risk-averse-person", "task-force risk-averse-person"),
-        ("disk-abcdefghijkl", "disk-abcdefghijkl"), ("AKIAABCDEFGHIJKLMNOP", "[REDACTED]"), ("gho_", "gho_"),
+        ("disk-abcdefghijkl", "disk-abcdefghijkl"), ("AKIA$sample_id", "[REDACTED]"), ("gho_", "gho_"),
     ] {
         let out = std.bytes.Bytes.new()
         let _ = scrub_known(dirty, mut out)
@@ -140,16 +141,16 @@ test "the breaker counts within its window" {
 test "a tool round has the same fingerprint however long the history is" {
     let turn = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hm\"},{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"ls\",\"input\":{\"p\":1}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"none\"}]}"
     let start = "{\"role\":\"user\",\"content\":\"go\"}"
-    let one = read_request(" {\"model\":\"m\",\"messages\":[$start,$turn]}")
-    let two = read_request("{\"messages\":[$start , $turn,$turn],\"model\":\"m\"}")
+    let one = read_request(" {\"model\":\"m\",\"messages\":[$start,$turn]}", true)
+    let two = read_request("{\"messages\":[$start , $turn,$turn],\"model\":\"m\"}", true)
     assert one.model == "m" && one.tool == "ls" && !one.tool_print.is_empty() && one.tool_print == two.tool_print
-    assert read_request("{\"messages\":[{\"role\":\"user\",\"content\":\"other\"},$turn]}").tool_print != one.tool_print
-    assert read_request("{\"messages\":[$start,$turn,$start]}").tool_print.is_empty()
-    let chat = read_request("{\"messages\":[$start,{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"none\"}]}")
+    assert read_request("{\"messages\":[{\"role\":\"user\",\"content\":\"other\"},$turn]}", true).tool_print != one.tool_print
+    assert read_request("{\"messages\":[$start,$turn,$start]}", true).tool_print.is_empty()
+    let chat = read_request("{\"messages\":[$start,{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"none\"}]}", true)
     assert chat.tool == "ls" && !chat.tool_print.is_empty()
-    let items = read_request("{\"input\":[$start,{\"type\":\"function_call\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"output\":\"none\"}]}")
+    let items = read_request("{\"input\":[$start,{\"type\":\"function_call\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"output\":\"none\"}]}", true)
     assert items.tool == "ls" && !items.tool_print.is_empty()
-    for odd in ["", "[]", "{\"messages\":5}", "{\"messages\":[1,null,[]]}", "{\"messages\":[", "{\"input\":\"text\"}"] { assert read_request(odd).tool_print.is_empty() }
+    for odd in ["", "[]", "{\"messages\":5}", "{\"messages\":[1,null,[]]}", "{\"messages\":[", "{\"input\":\"text\"}"] { assert read_request(odd, true).tool_print.is_empty() }
 }
 
 test "resets in every notation" {
@@ -289,7 +290,8 @@ test "an answer gets the id of its question and nothing else" {
     assert bytes_of(with_id("{ \"result\" : {\"id\":1}, \"id\" : \"old\" , \"x\":2}", "77")) == "{ \"result\" : {\"id\":1}, \"id\" : 77 , \"x\":2}"
     assert bytes_of(with_id("{\"x\":2}", "77")) == "{\"x\":2}"
     assert bytes_of(with_id("oops", "77")) == "oops"
-    assert element_places("[1, {\"a\":[2]} ,\"]\"]", 0)? == [1u64, 4, 15]
+    let at: u64 = 0
+    assert element_places("[1, {\"a\":[2]} ,\"]\"]", mut at)? == [1u64, 4, 15]
 }
 
 test "a cassette answers in the order of the recording" {
@@ -328,7 +330,112 @@ test "percentiles, and a terminal that stays in one piece" {
     let xs: Vec<f64> = [3.0, 1.0, 2.0]
     sort_numbers(mut xs)
     assert percentile(xs, 50) == 2.0 && percentile(xs, 95) == 3.0 && percentile([], 50) == 0.0
-    let r = Record { kind: "http", method: "GET", target: "/a\u{1b}[31m?q=1", error: "x\ny" }
+    let r = RecordMeta { kind: "http", method: "GET", target: "/a\u{1b}[31m?q=1", error: "x\ny" }
     let line = line_text(line_of(1, r))
     assert !line.contains("\u{1b}") && !line.contains("\n") && !line.contains("q=1")
+}
+
+test "upstream framing rejects conflicts even on a bodyless answer" {
+    for head in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 204 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 304 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n",
+    ] {
+        let h = parse_response(head)?
+        for method in ["HEAD", "GET"] { assert (try response_framing(h, method)).is_err() }
+    }
+    for line in ["HTTP/1.2 200 OK", "HTTP/1.x 200 OK", "HTTP/1.1 200 O\rK", "HTTP/1.1 200 O\nK", "HTTP/1.1 200 \u{1b}", "HTTP/1.1 200 \u{7f}"] {
+        assert (try parse_response("$line\r\n\r\n")).is_err()
+    }
+    assert parse_response("HTTP/1.0 200 A\tB\r\n\r\n")?.old
+    assert parse_response("HTTP/1.1 200\r\n\r\n")?.status == 200
+}
+
+test "SSE piece changes begin new words and preserve tokens spanning fields" {
+    let thinking = event("{\"thinking\":\"Done\"}")
+    for prefix in ["Bearer ", "sk-1234", "hf_", "gsk_", "xai-"] {
+        let start = claude_delta(prefix)
+        let end = claude_delta("SECRETabcdefghijklmnopqrstuv")
+        assert clean_body("$thinking$start$end", true).is_none()
+    }
+    let previous = event("{\"thinking\":\"sk-123\"}")
+    let tail = claude_delta("SECRET456789")
+    let safe = claude_delta("safe text")
+    assert clean_body("$previous$tail", true).is_none()
+    assert clean_body("$thinking$safe", true).is_some()
+}
+
+test "request inspection sees a late escaped model without tool history when disabled" {
+    let doc = "{\"inpu\\u0074\":[{\"type\":\"function_call\",\"name\":\"list\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"output\":\"ok\"}],\"mo\\u0064el\":\"late\"}"
+    let on = read_request(doc, true)
+    let off = read_request(doc, false)
+    assert on.model == "late" && on.tool == "list" && !on.tool_print.is_empty()
+    assert off.model == on.model && off.tool.is_empty() && off.tool_print.is_empty()
+    assert read_request("{\"model\":\"first\",\"messages\":[", false).model == "first"
+    assert read_request("{\"input\":\"plain\",\"model\":\"last\"}", true).model == "last"
+}
+
+test "unlogged MCP and SSE skip copies without losing event counts" {
+    let split = Splitter.new(1024)
+    split.buf.push_str("$GREETING\n")
+    let .Some(piece) = split.take(false) else { assert false; return }
+    assert record_piece(McpPlan {}, piece).is_empty()
+    assert record_piece(McpPlan { recorder: RecorderPlan { log: "calls" } }, piece) == std.bytes.of_str(GREETING)
+    let r = Reader.new(true, 0)
+    r.feed(claude_start(25), 1)
+    r.feed(claude_end(42), 2)
+    r.end(3)
+    assert r.tokens.total() == 112 && r.kept.is_empty() && r.bytes > 0
+}
+
+test "cached dial order expires and follows the working address across refresh" {
+    let a = std.sys.SocketAddr.localhost(80)
+    let b = std.sys.SocketAddr.localhost(81)
+    let cache = Routes { all: [a, b], until: 20, best: .Some(b) }
+    assert cache.order(19) == [b, a] && cache.order(20).is_empty()
+    cache.all = [a]
+    assert cache.order(19) == [a]
+    assert idle_reusable(.Blocked, 0) && !idle_reusable(.Blocked, 1)
+    assert !idle_reusable(.Ended, 0) && !idle_reusable(.Moved, 42) && !idle_reusable(.Failed { why: "closed" }, 0)
+    assert body_batch(true, 67_108_864) == 65_536 && body_batch(true, 12) == 12 && body_batch(false, 67_108_864) == 67_108_864
+}
+
+test "reports count writes and bucket errors without counting replayed or local tokens" {
+    let c = Counter.new()
+    let r = RecordMeta { kind: "http", model: "sample", status: 200, ok: true, input_tokens: 25, output_tokens: 42, cached_tokens: 40, cache_write_tokens: 5, total_tokens: 112 }
+    c.add(r)
+    r.replayed = true
+    c.add(r)
+    c.add(RecordMeta { kind: "http", status: 429, loop_tripped: true, total_tokens: 99 })
+    c.add(RecordMeta { kind: "http", status: 0, error: "upstream_timeout" })
+    c.add(RecordMeta { kind: "http", status: 502, error: "api_error" })
+    c.add(RecordMeta { kind: "mcp", from: "client" })
+    let s = c.sum(0)
+    assert s.total_tokens == 112 && s.cache_write_tokens == 5 && stats_text(s).contains("cache writes 5")
+    assert s.errors == 3 && s.error_counts.get("upstream_timeout")? == 1 && s.error_counts.get("502")? == 1
+    assert s.error_counts.get("loop_detected")? == 1 && !s.error_counts.contains("429")
+    assert s.models.get("sample")?.calls == 2 && s.models.get("sample")?.total_tokens == 112
+}
+
+test "inspect numbers valid rows before filtering and clips redacted UTF-8 previews" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("calls.jsonl")?
+        let body = ""
+        for _ in 0..2200 { body.push("å") }
+        let r = Record { kind: "mcp", from: "exchange", tool: "read", loop_tripped: true, body: .Some(body),
+            request: .Some("{\"password\":\"SECRETtest\"}"), headers: [Header { name: "Set-Cookie", value: "SECRETcookie" }] }
+        let row = std.json.encode(r)
+        std.sys.Fs.write_atomic(path, "{\"kind\":\"http\"}\njunk\n$row\n")?
+        let f = Filter { loops: true, errors: true, tool: "read" }
+        let lines = inspect(path, 1, f)?
+        assert lines.len() == 1 && lines[0].n == 2
+        let d = inspect_one(path, 2, f)?
+        assert d.body_truncated && (d.body ?? "").len() == 4096 && !d.request_truncated
+        assert d.headers[0].value == MARK && !(d.request ?? "").contains("SECRET")
+        assert (try inspect_one(path, 1, f)).is_err() && (try inspect_one(path, 3, f)).is_err()
+        assert stats_of(path)?.bad_lines == 1
+    }
 }

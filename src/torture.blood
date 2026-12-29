@@ -9,7 +9,7 @@ pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub deta
 @derive(std.Json)
 pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
 
-const NAMES: [str; 24] = [
+const NAMES: [str; 27] = [
     "HTTP passes through byte for byte",
     "event streams arrive live",
     "added latency",
@@ -34,6 +34,9 @@ const NAMES: [str; 24] = [
     "no process outlives an MCP session",
     "MCP kill switch",
     "a poller for each kind of input",
+    "launch receipt and quota-only streaming",
+    "a slow MCP reader",
+    "TLS upload and idle connection reuse",
 ]
 
 /// The checks that need the scripted upstream.
@@ -54,6 +57,7 @@ priv fn http_check(l: Lab, u: Upstream, number: u64) -> str
         11 => check_shutdown(l, u)?,
         12 => check_crowd(l, u)?,
         15 => check_reports(l, u)?,
+        25 => check_launch(l, u)?,
         _ => fail Flaw { why: "there is no check $number" },
     }
 }
@@ -74,7 +78,7 @@ priv fn with_upstream(l: Lab, number: u64) -> str
 }
 
 priv fn run_check(l: Lab, number: u64) -> str
-    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
 {
     match number {
         13 => check_impostor(l)?,
@@ -88,13 +92,15 @@ priv fn run_check(l: Lab, number: u64) -> str
         22 => check_mcp_leaks(l)?,
         23 => check_mcp_off(l)?,
         24 => check_mcp_inputs(l)?,
+        26 => check_pressure(l)?,
+        27 => check_rotation()?,
         _ => with_upstream(l, number)?,
     }
 }
 
 /// One check in a folder of its own.
 priv fn run_row(number: u64) -> CheckRow
-    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError }
 {
     let start = std.perf.now_ns()
     let program = std.sys.Process.self_path()?
@@ -108,7 +114,7 @@ priv fn run_row(number: u64) -> CheckRow
 
 /// Runs all checks, or the one that `--only` names.
 pub fn torture_check(raw: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Trouble }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { Trouble }
 {
     let a = Args.parse(raw, ["--only"], ["--all", "--json"])?
     if a.has("--help") { return show_help("torture-check")? }

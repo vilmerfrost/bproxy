@@ -143,12 +143,34 @@ priv fn mix_opening(m: std.json.Cursor, mut p: Print) fails { std.json.Bad } {
     }
 }
 
-priv fn read_ask(body: [u8], mut ask: Ask) fails { std.json.Bad } {
-    let root = std.json.Cursor.new(body)
-    if root.kind()? != .Object { return }
-    if root.opt_field("model")? is .Some(m) && m.kind()? == .Str { ask.model = m.as_str()? }
-    let .Some(list) = member_place(body, ["messages", "input", "contents"])? else { return }
-    let turns = element_places(body, list.0)?
+priv fn read_ask(body: [u8], loops: bool, mut ask: Ask) fails { std.json.Bad } {
+    let at = std.json.skip_ws(body, 1)
+    let turns: Vec<u64> = []
+    let found_list = false
+    let found_model = false
+    while at < body.len() && body[at] == '"' {
+        let start = at + 1
+        std.json.skip_value(body, mut at)?
+        let key = body[start..at - 1]
+        at = std.json.skip_ws(body, at)
+        if at >= body.len() || body[at] != ':' { return }
+        at = std.json.skip_ws(body, at + 1)
+        if at >= body.len() { return }
+        if !found_model && std.json.key_eq(key, "model") {
+            found_model = true
+            if body[at] == '"' { ask.model = std.json.Cursor.new(body[at..]).as_str()? }
+            if !loops || found_list { break }
+            std.json.skip_value(body, mut at)?
+        } else if loops && !found_list && (std.json.key_eq(key, "messages") || std.json.key_eq(key, "input") || std.json.key_eq(key, "contents")) {
+            found_list = true
+            if body[at] == '[' { turns = element_places(body, mut at)? } else { std.json.skip_value(body, mut at)? }
+            if found_model { break }
+        } else { std.json.skip_value(body, mut at)? }
+        at = std.json.skip_ws(body, at)
+        if at >= body.len() || body[at] != ',' { break }
+        at = std.json.skip_ws(body, at + 1)
+    }
+    if turns.is_empty() { return }
     let p = Print.new()
     let called = false
     let answered = false
@@ -170,11 +192,11 @@ priv fn read_ask(body: [u8], mut ask: Ask) fails { std.json.Bad } {
 }
 
 /// A body that is not JSON, or not of a known shape, has no model and no tool. That is no error.
-pub fn read_request(body: [u8]) -> Ask {
+pub fn read_request(body: [u8], loops: bool) -> Ask {
     let ask = Ask {}
     let at = std.json.skip_ws(body, 0)
     if at >= body.len() || body[at] != '{' { return ask }
-    try { read_ask(body[at..], mut ask)? } catch { std.json.Bad { .. } => { ask.tool = ""; ask.tool_print = "" } }
+    try { read_ask(body[at..], loops, mut ask)? } catch { std.json.Bad { .. } => { ask.tool = ""; ask.tool_print = "" } }
     ask
 }
 

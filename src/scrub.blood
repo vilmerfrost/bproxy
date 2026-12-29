@@ -96,6 +96,8 @@ pub struct Cleaned {
     pub hits: u64 = 0,
     priv spelled: std.bytes.Bytes,
     priv ends: Vec<u64> = [],
+    priv last_key: str = "",
+    priv starts: Vec<u64> = [],
 }
 
 pub fn Cleaned.new(room: u64) -> Cleaned {
@@ -127,7 +129,7 @@ pub fn clean_json(d: [u8], mut c: Cleaned) -> bool {
         catch { std.json.Bad { .. } => false }
     if !valid { return false }
     let before = c.out.len()
-    let piece = false
+    let piece = ""
     let i: u64 = 0
     while i < d.len() {
         let quote = std.bytes.find_byte(d, i, d.len(), '"')
@@ -140,7 +142,7 @@ pub fn clean_json(d: [u8], mut c: Cleaned) -> bool {
         if after < d.len() && d[after] == ':' {
             // Match the name a JSON reader sees, including Unicode escapes.
             let key = std.json.Cursor.new(raw).as_str() catch { std.json.Bad { .. } => text_of(d[quote + 1..end - 1]) }
-            piece = is_piece(key)
+            piece = if is_piece(key) { key.clone() } else { "" }
             if std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() {
                 c.hits += scrub_known(raw, mut c.out)
             } else {
@@ -168,7 +170,7 @@ pub fn clean_json(d: [u8], mut c: Cleaned) -> bool {
     true
 }
 
-priv fn clean_string(raw: [u8], piece: bool, mut c: Cleaned) {
+priv fn clean_string(raw: [u8], piece: str, mut c: Cleaned) {
     if raw.len() <= 2 { c.out.push_bytes(raw); return }
     let plain = try { std.json.Cursor.new(raw).as_str()? } catch { std.json.Bad { .. } => text_of(raw) }
     let clean = clean_text(plain)
@@ -178,7 +180,13 @@ priv fn clean_string(raw: [u8], piece: bool, mut c: Cleaned) {
     }
     // A long prefix may already look like a complete key. Check original bytes
     // across boundaries so replacing the prefix cannot hide the suffix.
-    if piece { c.spelled.push_str(plain); c.ends.push(c.spelled.len()) }
+    if !piece.is_empty() {
+        // A field switch starts a new word. Keep the original concatenation too,
+        // so a token split between two different keys still cannot escape.
+        if piece != c.last_key { c.starts.push(c.spelled.len()); c.last_key = piece.clone() }
+        c.spelled.push_str(plain)
+        c.ends.push(c.spelled.len())
+    }
 }
 
 /// Cleans a stream of server-sent events line by line; `data:` lines that hold JSON stay JSON.
@@ -207,10 +215,16 @@ priv fn clean_line(line: [u8], mut c: Cleaned) {
     c.out.push_str(clean)
 }
 
-priv fn split_token(d: [u8], ends: Vec<u64>) -> bool {
+priv fn split_token(d: [u8], ends: Vec<u64>, starts: Vec<u64>) -> bool {
+    let field: u64 = 0
     let i: u64 = 0
     for end in ends {
         if end == d.len() { break }
+        while field < starts.len() && starts[field] < end {
+            let at = starts[field]
+            if token_at(d[at..], 0) is .Some(hit) && hit.1 > end - at { return true }
+            field += 1
+        }
         while i < end {
             if token_at(d, i) is .Some(hit) {
                 if hit.1 > end { return true }
@@ -225,9 +239,10 @@ priv fn split_token(d: [u8], ends: Vec<u64>) -> bool {
 pub fn clean_body(d: [u8], events: bool) -> Option<Cleaned> {
     let c = Cleaned.new(d.len() + 64)
     if events { clean_events(d, mut c) } else if !clean_json(d, mut c) { clean_lines(d, mut c) }
-    if split_token(c.spelled.view_of(), c.ends) { return .None }
+    if split_token(c.spelled.view_of(), c.ends, c.starts) { return .None }
     c.spelled = std.bytes.Bytes.new()
     c.ends = []
+    c.starts = []
     .Some(c)
 }
 

@@ -4,6 +4,7 @@ namespace bproxy
 
 const CLIENT: u64 = 1
 const UPSTREAM: u64 = 2
+const TLS_BATCH: u64 = 65_536
 const CONNECT_NS: u64 = 10_000_000_000
 
 pub struct NetFail { pub why: str }
@@ -43,9 +44,10 @@ pub fn Watch.close(mut w: Watch) needs { std.sys.Poll } { tolerate(try std.sys.P
 pub fn Watch.wait(mut w: Watch, timeout_ns: u64) -> Ready needs { std.sys.Poll, std.sys.Clock } {
     let until = std.sys.Clock.now() + timeout_ns
     let r = Ready {}
-    while true {
+    while !std.tasks.scope_cancelled() {
         let left = less(until, std.sys.Clock.now())
         let n = std.sys.Poll.wait(mut w.poller, mut w.events, .Some(left)) catch { std.sys.IoError { .. } => return r }
+        if std.tasks.scope_cancelled() { return Ready {} }
         for e in w.events {
             if e.token.raw == CLIENT { r.client = true }
             if e.token.raw == UPSTREAM { r.upstream = true }
@@ -88,23 +90,61 @@ priv fn addresses(o: Origin) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fa
     }
 }
 
+/// One upstream per desk. Never hold the mutex during DNS, TCP or TLS.
+pub struct Routes {
+    pub all: Vec<std.sys.SocketAddr> = [],
+    pub until: u64 = 0,
+    pub best: Option<std.sys.SocketAddr> = .None,
+}
+
+pub fn Routes.order(routes: Routes, now: u64) -> Vec<std.sys.SocketAddr> {
+    if now >= routes.until { return [] }
+    let out = routes.all.clone()
+    if routes.best is .Some(best) {
+        for i in 0..out.len() {
+            if out[i] == best { out[i] = out[0]; out[0] = best; break }
+        }
+    }
+    out
+}
+
 /// Dials the upstream and, for `https`, shakes hands. `l` has to be closed.
-pub fn Link.open(mut l: Link, mut w: Watch, o: Origin, client: Option<tls.Client>)
+pub fn Link.open(mut l: Link, mut w: Watch, o: Origin, client: Option<tls.Client>, routes: Mutex<Routes>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { NetFail }
 {
-    let all = addresses(o)?
+    let now = std.sys.Clock.now()
+    let all = routes.with { mut cache => cache.order(now) }
+    let cached = !all.is_empty()
     let last = NetFail { why: "the upstream host has no address" }
-    for i in 0..all.len() {
-        // A dead address may cost three seconds, but not if it is the only one left.
-        let wait: i64 = if i + 1 < all.len() { 3 } else { 10 }
-        let dialed = try std.sys.Net.connect(all[i], .Some(std.os.Timespec { sec: wait, nsec: 0 }))
-        match move dialed {
-            .Err(e) => { last = net_fail("cannot reach the upstream", e) },
-            .Ok(fd) => {
-                l.adopt(mut w, move fd, client)?
-                return
-            },
+    let tried: Vec<std.sys.SocketAddr> = []
+    loop {
+        if all.is_empty() {
+            let fresh = addresses(o)?
+            let resolved = std.sys.Clock.now()
+            all = routes.with { mut cache =>
+                cache.all = fresh
+                cache.until = resolved + 60 * NS_PER_S
+                cache.order(resolved)
+            }
         }
+        for i in 0..all.len() {
+            if std.tasks.scope_cancelled() { fail NetFail { why: "the proxy is stopping" } }
+            let addr = all[i]
+            if tried.contains(addr) { continue }
+            tried.push(addr)
+            let wait = if i + 1 < all.len() { std.os.Timespec { sec: 0, nsec: 250_000_000 } } else { std.os.Timespec { sec: 10, nsec: 0 } }
+            match try std.sys.Net.connect(addr, .Some(wait)) {
+                .Err(e) => { last = net_fail("cannot reach the upstream", e) },
+                .Ok(fd) => {
+                    l.adopt(mut w, move fd, client)?
+                    routes.with { mut cache => cache.best = .Some(addr) }
+                    return
+                },
+            }
+        }
+        if !cached { break }
+        cached = false
+        all.clear()
     }
     fail last
 }
@@ -149,6 +189,10 @@ priv fn shake(move hs: tls.io.Handshake, mut w: Watch, raw: i32) -> Result<tls.i
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     loop {
+        if std.tasks.scope_cancelled() {
+            tls.io.Handshake.close(move hs)
+            return .Err("the proxy is stopping")
+        }
         match try tls.io.Handshake.drive(move hs, std.sys.Clock.now() / NS_PER_MS) {
             .Ok(.Open { stream }) => return .Ok(move stream),
             .Ok(.Waiting { hs: next }) => {
@@ -176,6 +220,10 @@ priv fn Watch.await_io(mut w: Watch, raw: i32, write: bool, timeout_ns: u64) nee
     w.listen_client(had)
 }
 
+fn body_batch(secure: bool, remaining: u64) -> u64 {
+    if secure { std.num.min(remaining, TLS_BATCH) } else { remaining }
+}
+
 /// Sends `head` and `body` as one piece where the socket lets it.
 pub fn Link.send(mut l: Link, mut w: Watch, head: [u8], body: [u8], timeout_ns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetFail }
@@ -184,6 +232,7 @@ pub fn Link.send(mut l: Link, mut w: Watch, head: [u8], body: [u8], timeout_ns: 
     let total = head.len() + body.len()
     let until = std.sys.Clock.now() + timeout_ns
     while true {
+        if std.tasks.scope_cancelled() { fail NetFail { why: "the proxy is stopping" } }
         let moved: u64 = 0
         // TLS takes new bytes only after its earlier records are out.
         if l.wants_write() && l.flush() is .Err(why) { fail NetFail { why: why.clone() } }
@@ -191,7 +240,9 @@ pub fn Link.send(mut l: Link, mut w: Watch, head: [u8], body: [u8], timeout_ns: 
             if sent == total { return }
             let a = if sent < head.len() { head[sent..] } else { head[0..0] }
             let b = if sent > head.len() { body[sent - head.len()..] } else { body }
-            match l.push(a, b) { .Ok(n) => { moved = n }, .Err(why) => fail NetFail { why } }
+            // The TLS stream retains its ciphertext buffer for the life of this connection.
+            let size = body_batch(l.secure.is_some(), b.len())
+            match l.push(a, b[0..size]) { .Ok(n) => { moved = n }, .Err(why) => fail NetFail { why } }
         }
         sent += moved
         if moved > 0 { continue }
@@ -242,6 +293,16 @@ priv fn Link.flush(mut l: Link) -> Result<u64, str> needs { std.sys.Net } {
     let flushed = s.flush()
     l.put(move s)
     match flushed { .Done | .Pending => .Ok(0), .Failed { .. } => .Err("the upstream hung up") }
+}
+
+/// A blocked TLS read with no application bytes consumed only control traffic.
+fn idle_reusable(got: Got, bytes: u64) -> bool { got is .Blocked && bytes == 0 }
+
+fn Link.absorb_control(mut l: Link) -> bool needs { std.sys.Net } {
+    if l.secure.is_none() { return false }
+    let plain = std.bytes.Bytes.new()
+    let got = l.recv(mut plain)
+    idle_reusable(got, plain.len())
 }
 
 /// Reads what is there onto the end of `into`.

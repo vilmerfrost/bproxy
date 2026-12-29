@@ -1,4 +1,4 @@
-# AGENTS.md: `bproxy` v1.0.0
+# AGENTS.md: `bproxy` v1.0.1
 
 ## Rule #1: run `blood guide` first
 
@@ -7,10 +7,10 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ## Use it
 
-- `bproxy http --upstream URL --log FILE`, then point the client's base URL at the address on standard error.
+- `bproxy http --upstream URL --log FILE`, then point the client's base URL at the address on standard error. Add `--listen 0 --ready-file ready.json` for the bound URL and PID.
 - `bproxy mcp --log FILE -- COMMAND` in front of an MCP server. Standard output belongs to the protocol.
-- `bproxy stats LOG --json` first, then `bproxy inspect LOG --errors-only --json`. Do not read the log itself: lines hold whole answers.
-- A `508` or a tool error that starts with `bproxy circuit breaker` means that you repeat yourself. Change the approach.
+- `bproxy stats LOG --json` first, then `bproxy inspect LOG --errors-only --json`. Use `--tool NAME`, `--loops-only` and `--record N` for bounded detail. Raw log lines hold whole answers.
+- On HTTP `508` or a local `429`, read `bproxy.reason`. Check the upstream for `request_failure` and change the tool input for `tool_loop`.
 
 ## Layout
 
@@ -36,7 +36,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 - **0% Python.** Blood only: no other language, wrapper or test script.
 - Functions stay at 450 lines or less, with the smallest `needs` that works. No `provide` in library code.
-- **Nothing is written before `scrub.blood` has seen it.** Only `run_recorder` writes, and only from a `Record`. Request headers never enter
+- **Nothing is written before `scrub.blood` has seen it.** Only the recorder writes traffic. The ready file contains only the bound URL and PID. Request headers never enter
   an `Exchange`. Errors on standard error name no header values, URLs with queries or bodies.
 - Bytes go out before they are parsed. A parser that fails skips; it never changes or holds back an answer.
 - Nothing slow on the way of an answer: hashing, cleaning and disk belong to the recorder.
@@ -45,7 +45,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 - No random bytes, no TLS. Never put a fixed seed in `link.blood`.
 - A replay never reaches the network. A miss is an error.
 - `tolerate(try ...)` marks a failure that changes nothing. Everything else is reported.
-- The breaker counts failures and tool rounds, never plain successes.
+- The breaker counts failed requests separately from successful tool rounds. Reuse the request fingerprint at settlement.
 - No personal paths, private names or real secrets. Planted secrets in tests hold the word `SECRET`.
 - README.md changes with the behavior, in the same commit.
 
@@ -53,7 +53,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ```sh
 blood check && blood lint && blood test
-blood build --release -o ./bproxy && ./bproxy torture-check --all   # 24/24
+blood build --release -o ./bproxy && ./bproxy torture-check --all   # 27/27
 bsynth scan --repo . --json                                         # 0 hazards
 ```
 

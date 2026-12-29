@@ -64,8 +64,10 @@ priv fn Mock.call(mut m: Mock, r: Rpc, json: [u8]) -> bool needs { std.sys.Proce
 }
 
 pub fn mock_mcp(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Trouble } {
-    let a = Args.parse(raw, ["--tally", "--exit"], [])?
+    let a = Args.parse(raw, ["--tally", "--exit", "--delay-ms"], [])?
     let m = Mock { tally: a.text("--tally"), exit: a.number("--exit", 0, 0, 100)?.to_u8() }
+    let delay = a.number("--delay-ms", 0, 0, 1000)?
+    if delay > 0 { std.time.sleep(std.time.millis(delay.to_i64())) }
     let s = Splitter.new(268_435_456)
     try {
         let going = true

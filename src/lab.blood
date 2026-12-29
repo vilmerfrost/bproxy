@@ -63,11 +63,10 @@ pub fn Lab.serve(l: Lab, args: Vec<str>) -> Running needs { std.sys.Process, std
     Running { child: move child, port: port.to_u16(), said }
 }
 
-/// Asks the proxy to stop and answers how it ended and how long that took.
-pub fn Running.stop(move r: Running) -> (std.sys.Exit, u64) needs { std.sys.Process } fails { Flaw } {
+/// Waits without sending another signal. A second signal would cut short the graceful drain.
+pub fn Running.wait_stopped(move r: Running) -> (std.sys.Exit, u64) needs { std.sys.Process } fails { Flaw } {
     let Running { child, port: _, said: _ } = move r
     let began = std.perf.now_ns()
-    tolerate(try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM))
     let ended = child.wait_within(10 * NS_PER_S) catch { std.sys.IoError { .. } => .None }
     let took = std.perf.now_ns() - began
     std.sys.IoChild.abort(move child)
@@ -243,6 +242,13 @@ pub const LEAKY: str = "{\"id\":\"msg_2\",\"model\":\"claude-sample-1\",\"conten
 priv fn play(u: Upstream, fd: std.os.Fd, h: Head, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
     let path = h.target.split("?")[0].clone()
     match path {
+        "/v1/conflict" => tell(fd, "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+        "/v1/invalid-reason" => tell(fd, "HTTP/1.1 200 OK\nInjected: true\r\nContent-Length: 0\r\n\r\n"),
+        "/v1/switched" => {
+            let first = event("{\"thinking\":\"Done\"}")
+            let pieces = "$first${claude_delta("Bearer ")}${claude_delta("switchSECRET123456789")}"
+            tell(fd, "$STREAM_HEAD\r\n${chunk(pieces)}0\r\n\r\n")
+        },
         "/v1/fast" => json_answer(fd, "200 OK", "", "{\"ok\":true}"),
         "/v1/messages" => json_answer(fd, "200 OK", LIMITS, "{\"id\":\"msg_0\",\"model\":\"claude-sample-1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":100,\"output_tokens\":7}}"),
         "/v1/messages/stream" => {

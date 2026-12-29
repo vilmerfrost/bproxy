@@ -11,14 +11,15 @@ pub fn Desk.new(plan: HttpPlan, move cassette: Option<Cassette>) -> Desk needs {
     let replaying = cassette.is_some()
     let tape = cassette ?? Cassette.empty()
     Desk {
-        plan: plan.clone(), roots: move roots, breaker: Mutex.new(Breaker.new(plan.max_loops, plan.window_ns)), cassette: Mutex.new(move tape), replaying,
+        plan: plan.clone(), roots: move roots, routes: Mutex.new(Routes {}), breaker: Mutex.new(Breaker.new(plan.max_loops, plan.window_ns)), cassette: Mutex.new(move tape), replaying,
         outbox: std.sync.Channel.new<Note>(1024), busy: Atomic.new(0u64), open: Atomic.new(0u64),
     }
 }
 
 pub fn Desk.close(move desk: Desk) {
-    let Desk { plan: _, roots, breaker, cassette, replaying: _, outbox, busy: _, open: _ } = move desk
+    let Desk { plan: _, roots, routes, breaker, cassette, replaying: _, outbox, busy: _, open: _ } = move desk
     match move roots { .Some(r) => std.sync.Shared.release(move r), .None => () }
+    let _ = Mutex.into_inner(move routes)
     let _ = Mutex.into_inner(move breaker)
     let _ = Mutex.into_inner(move cassette)
     std.sync.Channel.release(move outbox)
@@ -105,21 +106,44 @@ pub fn accept_until_signal(desk: Desk, listener: std.os.Fd, signals: std.sys.Sig
     }
 }
 
+@derive(std.Json)
+pub struct Listening { pub listen: str, pub pid: u32 }
+
+/// Probe the same directory and permissions as the writer without replacing an existing snapshot.
+fn check_quota_path(path: str) needs { std.sys.Fs } fails { Trouble } {
+    if path.is_empty() { return }
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .Dir {
+        fail Trouble { why: "--quota-out needs a file, not a directory" }
+    }
+    let probe = std.sys.AtomicFile.create(path, 0o600) catch { e => fail io_trouble("cannot write --quota-out", e) }
+    std.sys.AtomicFile.abort(move probe)
+}
+
 /// Runs the proxy: a recorder beside the connections, and the recorder ends last.
 pub fn run_http(plan: HttpPlan, replay: str, signals: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { Trouble }
 {
+    check_quota_path(plan.recorder.quota_out)?
     let tape: Option<Cassette> = if replay.is_empty() { .None } else { .Some(Cassette.load(replay, "http")?) }
     let desk = Desk.new(plan, move tape)?
     defer Desk.close(move desk)
     let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
     defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
-    let listener = try { std.sys.Net.listen(plan.listen, std.sys.ListenOptions {})? } catch { e => fail io_trouble("cannot listen", e) }
+    let listener = try { std.sys.Net.listen(plan.listen, std.sys.ListenOptions {})? } catch { e => {
+        let trouble = io_trouble("cannot listen", e)
+        if e.kind is .Other { code } && code == std.os.EADDRINUSE { trouble.why.push(" (try --listen 127.0.0.1:0)") }
+        fail trouble
+    } }
     defer std.sys.Net.close_quiet(move listener)
     let port = try { std.sys.Net.local_port(listener)? } catch { e => fail io_trouble("cannot listen", e) }
     let to = if plan.origin is .Some(o) && replay.is_empty() { "${if o.secure { "https" } else { "http" }}://${o.authority()}${o.base}" } else { "the cassette, offline" }
-    std.sys.Stdio.eprintln("bproxy http: listening on http://${plan.listen.with_port(port).text()} -> $to")
+    let listen = "http://${plan.listen.with_port(port).text()}"
+    if !plan.ready_file.is_empty() {
+        let ready = Listening { listen: listen.clone(), pid: std.sys.Process.pid() }
+        try { write_private(plan.ready_file, "${std.json.encode(ready)}\n")? } catch { e => fail io_trouble("cannot write --ready-file", e) }
+    }
+    std.sys.Stdio.eprintln("bproxy http: listening on $listen -> $to")
     let failed: Option<std.sys.IoError> = .None
     scope {
         let recorder = fork { run_recorder(plan.recorder, log, desk.outbox) }

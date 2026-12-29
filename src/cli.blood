@@ -2,12 +2,12 @@ namespace bproxy
 
 // The command line: help, options, exit status.
 
-const HELP: str = "bproxy 1.0.0: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
+const HELP: str = "bproxy 1.0.1: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
 
   bproxy http --upstream URL [options]           local reverse proxy for an LLM API
   bproxy mcp [options] -- COMMAND [ARGS...]      wiretap around an MCP stdio server
   bproxy stats LOG [--json]                      latency, tokens, errors and loops of a log
-  bproxy inspect LOG [--limit N] [--errors-only] [--json]
+  bproxy inspect LOG [--limit N] [--errors-only] [--tool NAME] [--loops-only] [--record N] [--json]
   bproxy doctor [--json]                         what this machine offers
   bproxy torture-check [--all] [--only N] [--json]
 
@@ -17,6 +17,7 @@ const HELP: str = "bproxy 1.0.0: flight recorder, circuit breaker and quota read
 const HELP_HTTP: str = "bproxy http --upstream URL [options]
 
   --listen ADDR         loopback address to listen on (default 127.0.0.1:8787, port 0 picks one)
+  --ready-file FILE     atomically publish listen URL and pid (JSON, mode 0600)
   --upstream URL        where requests go, such as https://api.anthropic.com
   --log FILE            append one JSON line per exchange; also the cassette for --replay
   --log-requests        keep request bodies in the log too, redacted
@@ -43,7 +44,7 @@ const HELP_MCP: str = "bproxy mcp [options] -- COMMAND [ARGS...]
 "
 
 const HELP_STATS: str = "bproxy stats LOG [--json]\n"
-const HELP_INSPECT: str = "bproxy inspect LOG [--limit N] [--errors-only] [--json]\n\n  --limit N        the last N records (default 20)\n  --errors-only    failed calls and tripped loops only\n"
+const HELP_INSPECT: str = "bproxy inspect LOG [--limit N] [--errors-only] [--tool NAME] [--loops-only] [--record N] [--json]\n\n  --limit N        the last N records (default 20)\n  --errors-only    failed calls and tripped loops only\n  --loops-only     breaker refusals only\n  --tool NAME      exact tool name\n  --record N       one numbered record with headers and 4096-byte redacted previews\n"
 const HELP_DOCTOR: str = "bproxy doctor [--json]\n"
 const HELP_TORTURE: str = "bproxy torture-check [--all] [--only N] [--json]\n\nRuns this program against real sockets and processes on this machine.\n"
 
@@ -83,7 +84,7 @@ priv fn different_files(paths: Vec<str>) needs { std.sys.Fs } fails { Trouble } 
     for path in paths {
         if path.is_empty() { continue }
         let full = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
-        if seen.contains(full) { fail usage_error("--log, --quota-out and --replay have to be different files") }
+        if seen.contains(full) { fail usage_error("--log, --quota-out, --ready-file and --replay have to be different files") }
         seen.push(full)
     }
 }
@@ -93,11 +94,12 @@ priv fn http_plan(a: Args) -> HttpPlan needs { std.sys.Fs } fails { Trouble } {
     let upstream = a.text("--upstream")
     let replay = a.text("--replay")
     if upstream.is_empty() && replay.is_empty() { fail usage_error("bproxy http needs --upstream URL or --replay FILE") }
-    different_files([a.text("--log"), a.text("--quota-out"), replay])?
+    different_files([a.text("--log"), a.text("--quota-out"), a.text("--ready-file"), replay])?
     let status = a.number("--loop-status", 508, 1, 599)?
     if status != 508 && status != 429 { fail usage_error("--loop-status is 508 or 429") }
     let listen = a.text("--listen")
     HttpPlan {
+        ready_file: a.text("--ready-file"),
         listen: listen_address(if listen.is_empty() { "127.0.0.1:8787" } else { listen })?,
         origin: if upstream.is_empty() { .None } else { .Some(parse_origin(upstream)?) },
         recorder: RecorderPlan { log: a.text("--log"), quota_out: a.text("--quota-out"), account: clean_text(a.text("--account")), requests: a.has("--log-requests") },
@@ -130,12 +132,12 @@ priv fn say(text: str) needs { std.sys.Stdio } fails { Trouble } {
 }
 
 priv fn http_command(raw: Vec<str>, off: bool) -> u8
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { Trouble }
 {
     let a = Args.parse(raw, [
         "--listen", "--upstream", "--log", "--quota-out", "--account", "--provider", "--max-loops", "--loop-window", "--loop-status", "--replay",
-        "--max-body", "--max-capture", "--timeout", "--max-conns",
+        "--ready-file", "--max-body", "--max-capture", "--timeout", "--max-conns",
     ], ["--log-requests"])?
     if a.has("--help") { return show_help("http")? }
     if off { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1"); return 78 }
@@ -169,9 +171,18 @@ priv fn stats_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
 }
 
 priv fn inspect_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
-    let a = Args.parse(raw, ["--limit"], ["--errors-only", "--json"])?
+    let a = Args.parse(raw, ["--limit", "--tool", "--record"], ["--errors-only", "--loops-only", "--json"])?
     if a.has("--help") { return show_help("inspect")? }
-    let lines = inspect(a.one_place("log")?, a.number("--limit", 20, 1, 100_000)?, a.has("--errors-only"))?
+    let path = a.one_place("log")?
+    let limit = a.number("--limit", 20, 1, 100_000)?
+    let filter = Filter { tool: a.text("--tool"), loops: a.has("--loops-only"), errors: a.has("--errors-only") }
+    let n = a.number("--record", 0, 1, std.u64.MAX)?
+    if n > 0 {
+        let detail = inspect_one(path, n, filter)?
+        say(if a.has("--json") { "${std.json.encode(detail)}\n" } else { "${std.json.encode_pretty(detail)}\n" })?
+        return 0
+    }
+    let lines = inspect(path, limit, filter)?
     if a.has("--json") { say("${std.json.encode(lines)}\n")?; return 0 }
     let out = ""
     for l in lines { out.push("${line_text(l)}\n") }

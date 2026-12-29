@@ -22,16 +22,17 @@ pub fn member_place(json: [u8], names: Vec<str>) -> Option<(u64, u64)> fails { s
     .None
 }
 
-/// Where each element of the array at `from` begins. Empty if there is no array.
-pub fn element_places(json: [u8], from: u64) -> Vec<u64> fails { std.json.Bad } {
+/// Where each element begins. Leaves the cursor ready for the next field.
+fn element_places(json: [u8], mut at: u64) -> Vec<u64> fails { std.json.Bad } {
     let out: Vec<u64> = []
-    if from >= json.len() || json[from] != '[' { return out }
-    let at = std.json.skip_ws(json, from + 1)
+    at = std.json.skip_ws(json, at + 1)
     while at < json.len() && json[at] != ']' {
         out.push(at)
         std.json.skip_value(json, mut at)?
         at = std.json.skip_ws(json, at)
         if at < json.len() && json[at] == ',' { at = std.json.skip_ws(json, at + 1) }
     }
+    if at >= json.len() { fail std.json.Bad { at, expected: "]", found: .End } }
+    at += 1
     out
 }
