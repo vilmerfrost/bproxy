@@ -183,7 +183,7 @@ machine, over loopback, with log and quota on.
 | bproxy's own time per HTTP request, p50 / p95 | 3 to 6 / 6 to 13 µs | 7 to 9 / 16 to 18 µs |
 | bproxy's own time per MCP call, p50 / p95 | 1 / 2 to 4 µs | 5 to 6 / 6 to 11 µs |
 
-The table dates from 1.0.1. Version 1.1.0 stayed within the macOS range for its own time. On shared Linux virtual machines it added
+The table dates from 1.0.1. On macOS, version 1.1.0 took 3 / 8 µs of its own per HTTP request and 2 / 4 µs per MCP call. On shared Linux virtual machines it added
 21 to 43 µs at the median, and 99 µs in one run on a busy one. The 95th percentile there follows the load of the machine.
 
 The breaker reads top-level request fields in one pass and reuses the whole-request fingerprint. With `--max-loops 0`,
