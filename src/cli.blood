@@ -2,7 +2,7 @@ namespace bproxy
 
 // The command line: help, options, exit status.
 
-const HELP: str = "bproxy 1.1.1: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
+const HELP: str = "bproxy 1.2.0: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
 
   bproxy http --upstream URL [options]           local reverse proxy for an LLM API
   bproxy mcp [options] -- COMMAND [ARGS...]      wiretap around an MCP stdio server

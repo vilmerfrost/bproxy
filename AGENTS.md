@@ -1,4 +1,4 @@
-# AGENTS.md: `bproxy` v1.1.1
+# AGENTS.md: `bproxy` v1.2.0
 
 ## Rule #1: run `blood guide` first
 

@@ -1,10 +1,10 @@
-# bproxy v1.1.1
+# bproxy v1.2.0
 
 A local flight recorder and circuit breaker for agent traffic: LLM APIs over HTTP, and MCP servers over stdio.
 Written in Blood `0.0.28`, without Python. TLS comes from a linked AWS-LC. macOS (arm64) and Linux (x86_64).
 
 Use this instead of unmonitored HTTP/MCP calls. Run `bproxy --help` or add `--help` to any command for an example,
-the off switch and exit codes. `bproxy --version` prints `bproxy 1.1.1`.
+the off switch and exit codes. `bproxy --version` prints `bproxy 1.2.0`.
 
 ```sh
 bproxy http --upstream https://api.anthropic.com --log llm.jsonl --quota-out quota.json
@@ -260,7 +260,7 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 
 ## Local telemetry
 
-`btelemetry` 0.3.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.4.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status.
 The outcome is `refused` when the loop breaker trips, the proxy blocks an unsafe address or the recorder withholds a stream or MCP response containing a split secret. It records no arguments or
@@ -277,8 +277,8 @@ to disable recording, including in sensitive project directories.
 
 | Package | Source | For |
 |---|---|---|
-| `bsafe` 0.3.0 | Git, commit `c8af70e396b0876317fa2bc334c0d1095e1dc877`, `caps: [.Fs]` | Redaction |
+| `bsafe` 0.4.0 | Git, commit `5909e486fe6172e4fce9e4db148a1c7afb95220c`, `caps: [.Fs]` | Redaction |
 | `tls`, `tls.io`, `tls.awslc` | Blood `0.0.28`. `tls.awslc` links a pinned static AWS-LC archive | `https` upstreams |
-| `btelemetry` 0.3.0 | Git, commit `7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c` | Local CLI metrics |
+| `btelemetry` 0.4.0 | Git, commit `550f76d80d85b262344aac10eccbf5ebeb0be5d8` | Local CLI metrics |
 
 MIT license, see [LICENSE](LICENSE).

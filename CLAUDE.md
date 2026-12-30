@@ -1,4 +1,4 @@
-# CLAUDE.md: `bproxy` v1.1.1
+# CLAUDE.md: `bproxy` v1.2.0
 
 1. **Rule #1:** run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide list` and `blood show <symbol>` before you write
    Blood code. Never guess Rust or Zig syntax.
