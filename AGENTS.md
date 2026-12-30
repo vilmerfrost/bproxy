@@ -1,4 +1,4 @@
-# AGENTS.md: `bproxy` v1.0.1
+# AGENTS.md: `bproxy` v1.1.0
 
 ## Rule #1: run `blood guide` first
 
@@ -10,6 +10,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 - `bproxy http --upstream URL --log FILE`, then point the client's base URL at the address on standard error. Add `--listen 0 --ready-file ready.json` for the bound URL and PID.
 - `bproxy mcp --log FILE -- COMMAND` in front of an MCP server. Standard output belongs to the protocol.
 - `bproxy stats LOG --json` first, then `bproxy inspect LOG --errors-only --json`. Use `--tool NAME`, `--loops-only` and `--record N` for bounded detail. Raw log lines hold whole answers.
+- `--replay LOG --strict-replay` in tests: each recorded answer once, exit 1 on a retry too many, an unused answer or a missing body.
 - On HTTP `508` or a local `429`, read `bproxy.reason`. Check the upstream for `request_failure` and change the tool input for `tool_loop`.
 
 ## Layout
@@ -30,6 +31,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/scrub.blood` | Redaction |
 | `src/quota.blood` | Rate-limit headers to a schema 1 snapshot |
 | `src/cassette.blood`, `src/report.blood`, `src/doctor.blood` | Replay, `stats` and `inspect`, `doctor` |
+| `src/bproxy_tests.blood`, `src/regress_tests.blood` | Fast tests of single parts; tests for faults that were fixed, with sockets and whole cassettes |
 | `src/lab*.blood`, `src/mock.blood`, `src/torture*.blood` | The torture suite. `bproxy mock-mcp` is its MCP server and stays out of the help |
 
 ## Rules for changes
@@ -45,6 +47,12 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 - No random bytes, no TLS. Never put a fixed seed in `link.blood`.
 - A replay never reaches the network. A miss is an error.
 - `tolerate(try ...)` marks a failure that changes nothing. Everything else is reported.
+- Only `cassette.blood` decides what a replay may answer. Without `--strict-replay` the last answer still repeats.
+- `desk.open` counts every accepted client once. Whoever refuses or drops a counted client gives its place back first (`Desk.hand_over`).
+- `Watch` owns all registrations of its poller. Nothing else registers there, and a wait for a slow client leaves the upstream out.
+- `tls.Tls` is provided in `main.blood` (`tls.awslc.Sys, tls.awslc.Live`) and in tests only. The `tls.io` constructors close the socket when they fail: never close it again.
+- `check_rotation` keeps its peer on `tls.TlsServer`, the pure Blood engine, because it drives `Session.update_keys` itself.
+- An upstream must not remove `Content-Length` through its `Connection` header.
 - The breaker counts failed requests separately from successful tool rounds. Reuse the request fingerprint at settlement.
 - No personal paths, private names or real secrets. Planted secrets in tests hold the word `SECRET`.
 - README.md changes with the behavior, in the same commit.
@@ -53,7 +61,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ```sh
 blood check && blood lint && blood test
-blood build --release -o ./bproxy && ./bproxy torture-check --all   # 27/27
+blood build --release -o ./bproxy && ./bproxy torture-check --all   # 29/29
 bsynth scan --repo . --json                                         # 0 hazards
 ```
 

@@ -20,7 +20,7 @@ pub fn Impostor.close(move i: Impostor) needs { std.sys.Net } {
 }
 
 /// A certificate for this address, signed by an authority nobody has heard of.
-priv fn forge(now: std.time.Timestamp, mut anchor: Vec<u8>) -> tls.TlsServer fails { Flaw } {
+priv fn forge(now: std.time.Timestamp, mut anchor: Vec<u8>) -> tls.ServerConfig fails { Flaw } {
     let ca_key: [u8; 32] = [7u8; 32]
     let leaf_key: [u8; 32] = [9u8; 32]
     let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000 }, not_after: std.time.Timestamp { ns: now.ns + 3_600_000_000_000 } }
@@ -35,15 +35,16 @@ priv fn forge(now: std.time.Timestamp, mut anchor: Vec<u8>) -> tls.TlsServer fai
     } catch { _ => fail Flaw { why: "cannot make the certificate of the impostor" } }
     try {
         let identity = tls.ServerIdentity.from_pem(made.0, made.1, [])?
-        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+        tls.ServerConfig { identities: [identity], fallback: .Some(0) }
     } catch { e => fail Flaw { why: "cannot use the certificate of the impostor: $e" } }
 }
 
 /// Shakes hands with one visitor and counts the bytes that arrive in the clear.
-priv fn Impostor.greet(i: Impostor, server: tls.TlsServer, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+priv fn Impostor.greet(i: Impostor, server: tls.Server, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     let _ = i.visits.fetch_add(1, std.sync.Ordering.AcqRel)
     let seed: [u8; 32] = [3u8; 32]
-    let hs = tls.io.Handshake.server(server, move fd, seed, std.sys.Clock.now() / NS_PER_MS, 3000)
+    // The constructor closes the socket itself when it fails.
+    let .Ok(hs) = try tls.io.Handshake.server(server, move fd, seed, std.sys.Clock.now() / NS_PER_MS, 3000) else { return }
     loop {
         match try tls.io.Handshake.drive(move hs, std.sys.Clock.now() / NS_PER_MS) {
             .Ok(.Waiting { hs: next }) => { hs = move next; std.time.sleep(std.time.millis(1)) },
@@ -64,10 +65,11 @@ priv fn Impostor.greet(i: Impostor, server: tls.TlsServer, move fd: std.os.Fd) n
     }
 }
 
-pub fn Impostor.work(i: Impostor) needs { std.sys.Net, std.sys.Clock } fails { Flaw } {
+pub fn Impostor.work(i: Impostor) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { Flaw } {
     let unused: Vec<u8> = []
-    let server = forge(std.sys.Clock.wall(), mut unused)?
-    defer tls.TlsServer.close(move server)
+    let config = forge(std.sys.Clock.wall(), mut unused)?
+    let server = try { tls.Tls.open_server(move config)? } catch { _ => fail Flaw { why: "cannot use the certificate of the impostor" } }
+    defer tls.Tls.close_server(move server)
     while !i.stop.load(std.sync.Ordering.Acquire) {
         match try std.sys.Net.accept(i.listener) {
             .Ok(fd) => { tolerate(try std.sys.Net.set_nonblocking(fd, true)); i.greet(server, move fd) },
@@ -76,7 +78,7 @@ pub fn Impostor.work(i: Impostor) needs { std.sys.Net, std.sys.Clock } fails { F
     }
 }
 
-/// A local test peer. Send a KeyUpdate after the first upload and expect more on the same socket.
+/// A local test peer on the pure Blood engine, whatever layer the client under test runs on. Send a KeyUpdate after the first upload and expect more on the same socket.
 priv fn rotation_peer(server: tls.TlsServer, move fd: std.os.Fd) -> bool needs { std.sys.Net, std.os.Libc, std.sys.Random } {
     defer std.sys.Net.close_quiet(move fd)
     let seed: [u8; 32] = [0u8; 32]
@@ -126,7 +128,7 @@ priv fn rotation_peer(server: tls.TlsServer, move fd: std.os.Fd) -> bool needs {
 }
 
 priv fn rotation_client(i: Impostor, anchor: Vec<u8>) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, tls.Tls }
 {
     let .Ok(roots) = try tls.TrustStore.from_pem(anchor) else { return false }
     let .Ok(name) = try tls.ServerName.parse("127.0.0.1") else { return false }
@@ -152,11 +154,12 @@ priv fn rotation_client(i: Impostor, anchor: Vec<u8>) -> bool
     ok is .Ok(true)
 }
 
-pub fn check_rotation() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.tasks.Tasks } fails { Flaw } {
+pub fn check_rotation() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.os.Libc, std.tasks.Tasks, tls.Tls } fails { Flaw } {
     let i = Impostor.open()?
     defer Impostor.close(move i)
     let anchor: Vec<u8> = []
-    let server = forge(std.sys.Clock.wall(), mut anchor)?
+    let config = forge(std.sys.Clock.wall(), mut anchor)?
+    let server = try { tls.TlsServer.from_config(move config)? } catch { e => fail Flaw { why: "cannot use the certificate of the test peer: $e" } }
     defer tls.TlsServer.close(move server)
     let passed = false
     scope {

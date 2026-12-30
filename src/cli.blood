@@ -2,7 +2,7 @@ namespace bproxy
 
 // The command line: help, options, exit status.
 
-const HELP: str = "bproxy 1.0.1: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
+const HELP: str = "bproxy 1.1.0: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
 
   bproxy http --upstream URL [options]           local reverse proxy for an LLM API
   bproxy mcp [options] -- COMMAND [ARGS...]      wiretap around an MCP stdio server
@@ -28,6 +28,7 @@ const HELP_HTTP: str = "bproxy http --upstream URL [options]
   --loop-window SECS    how long repeats are remembered (default 300)
   --loop-status CODE    508 or 429 for a tripped request (default 508)
   --replay FILE         answer from a cassette; nothing is sent anywhere
+  --strict-replay       with --replay: each recorded answer once; exit 1 if the run and the cassette differ
   --max-body BYTES      largest request body (default 67108864)
   --max-capture BYTES   largest answer kept in the log (default 16777216)
   --timeout SECS        longest silence of the upstream (default 600)
@@ -40,6 +41,7 @@ const HELP_MCP: str = "bproxy mcp [options] -- COMMAND [ARGS...]
   --max-loops N         identical failing calls before the breaker trips (default 6, 0 off)
   --loop-window SECS    how long failures are remembered (default 300)
   --replay FILE         answer from a cassette; no server is started
+  --strict-replay       with --replay: each recorded answer once; exit 1 if the session and the cassette differ
   --max-capture BYTES   largest message looked at (default 16777216); larger ones pass unread
 "
 
@@ -89,11 +91,16 @@ priv fn different_files(paths: Vec<str>) needs { std.sys.Fs } fails { Trouble } 
     }
 }
 
+priv fn needs_replay(a: Args) fails { Trouble } {
+    if a.has("--strict-replay") && a.text("--replay").is_empty() { fail usage_error("--strict-replay needs --replay FILE") }
+}
+
 priv fn http_plan(a: Args) -> HttpPlan needs { std.sys.Fs } fails { Trouble } {
     a.no_places()?
     let upstream = a.text("--upstream")
     let replay = a.text("--replay")
     if upstream.is_empty() && replay.is_empty() { fail usage_error("bproxy http needs --upstream URL or --replay FILE") }
+    needs_replay(a)?
     different_files([a.text("--log"), a.text("--quota-out"), a.text("--ready-file"), replay])?
     let status = a.number("--loop-status", 508, 1, 599)?
     if status != 508 && status != 429 { fail usage_error("--loop-status is 508 or 429") }
@@ -106,7 +113,7 @@ priv fn http_plan(a: Args) -> HttpPlan needs { std.sys.Fs } fails { Trouble } {
         provider: clean_text(a.text("--provider")), max_loops: a.number("--max-loops", 6, 0, 1000)?,
         window_ns: a.number("--loop-window", 300, 1, 86_400)? * NS_PER_S, loop_status: status,
         max_body: a.number("--max-body", 67_108_864, 1, 1_073_741_824)?, capture: a.number("--max-capture", 16_777_216, 0, 268_435_456)?,
-        timeout_ns: a.number("--timeout", 600, 1, 86_400)? * NS_PER_S, max_conns: a.number("--max-conns", 128, 1, 200)?,
+        timeout_ns: a.number("--timeout", 600, 1, 86_400)? * NS_PER_S, max_conns: a.number("--max-conns", 128, 1, 200)?, strict_replay: a.has("--strict-replay"),
     }
 }
 
@@ -115,10 +122,12 @@ priv fn mcp_plan(a: Args) -> McpPlan needs { std.sys.Fs } fails { Trouble } {
     if (a.rest.is_empty() && a.text("--replay").is_empty()) || (!a.rest.is_empty() && a.rest[0].is_empty()) {
         fail usage_error("bproxy mcp needs -- COMMAND or --replay FILE")
     }
+    needs_replay(a)?
     different_files([a.text("--log"), a.text("--replay")])?
     McpPlan {
         command: a.rest.clone(), recorder: RecorderPlan { log: a.text("--log") }, max_loops: a.number("--max-loops", 6, 0, 1000)?,
         window_ns: a.number("--loop-window", 300, 1, 86_400)? * NS_PER_S, capture: a.number("--max-capture", 16_777_216, 0, 268_435_456)?,
+        strict_replay: a.has("--strict-replay"),
     }
 }
 
@@ -132,13 +141,13 @@ priv fn say(text: str) needs { std.sys.Stdio } fails { Trouble } {
 }
 
 priv fn http_command(raw: Vec<str>, off: bool) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, tls.Tls }
     fails { Trouble }
 {
     let a = Args.parse(raw, [
         "--listen", "--upstream", "--log", "--quota-out", "--account", "--provider", "--max-loops", "--loop-window", "--loop-status", "--replay",
         "--ready-file", "--max-body", "--max-capture", "--timeout", "--max-conns",
-    ], ["--log-requests"])?
+    ], ["--log-requests", "--strict-replay"])?
     if a.has("--help") { return show_help("http")? }
     if off { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1"); return 78 }
     let plan = http_plan(a)?
@@ -152,7 +161,7 @@ priv fn http_command(raw: Vec<str>, off: bool) -> u8
 priv fn mcp_command(raw: Vec<str>, off: bool) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc, PipeSys } fails { Trouble }
 {
-    let a = Args.parse(raw, ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], [])?
+    let a = Args.parse(raw, ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], ["--strict-replay"])?
     if a.has("--help") { return show_help("mcp")? }
     if off && a.rest.is_empty() { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1, and there is no command to run"); return 78 }
     let plan = mcp_plan(a)?
@@ -207,7 +216,7 @@ priv fn doctor_command(raw: Vec<str>, off: bool) -> u8 needs { std.sys.Fs, std.s
 pub fn run(raw: Vec<str>) -> u8
     needs {
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals,
-        std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, PipeSys,
+        std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, PipeSys, tls.Tls,
     }
 {
     let off = (std.sys.Env.var("BPROXY_OFF") ?? "") == "1"

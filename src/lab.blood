@@ -74,6 +74,17 @@ pub fn Running.wait_stopped(move r: Running) -> (std.sys.Exit, u64) needs { std.
     (e, took)
 }
 
+/// Asks the proxy to stop and answers its exit status with everything it said since it started to listen.
+pub fn Running.stop(move r: Running) -> Ran needs { std.sys.Process } fails { Flaw } {
+    tolerate(try std.sys.Process.kill(r.child.pid().to_u64(), std.os.SIGTERM))
+    let said = std.bytes.Bytes.new()
+    for _ in 0..1000 {
+        if (r.child.read_stderr_within(mut said, 10 * NS_PER_S) catch { std.sys.IoError { .. } => 0 }) == 0 { break }
+    }
+    let (status, _) = Running.wait_stopped(move r)?
+    Ran { status, out: "", err: text_of(said.view_of()) }
+}
+
 /// Whether a process with this id is there.
 pub fn is_alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
 
@@ -247,6 +258,13 @@ priv fn play(u: Upstream, fd: std.os.Fd, h: Head, body: str) -> bool needs { std
         "/v1/switched" => {
             let first = event("{\"thinking\":\"Done\"}")
             let pieces = "$first${claude_delta("Bearer ")}${claude_delta("switchSECRET123456789")}"
+            tell(fd, "$STREAM_HEAD\r\n${chunk(pieces)}0\r\n\r\n")
+        },
+        "/v1/nominated" => tell(fd, "HTTP/1.1 200 OK\r\nConnection: content-length\r\nContent-Length: 5\r\n\r\nhello"),
+        "/v1/nominated-empty" => tell(fd, "HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 0\r\n\r\n"),
+        "/v1/two-blocks" => {
+            let opened = event("{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+            let pieces = "$opened${claude_delta("Done")}$opened${claude_delta("Bearer ")}${claude_delta("blockSECRET123456789")}"
             tell(fd, "$STREAM_HEAD\r\n${chunk(pieces)}0\r\n\r\n")
         },
         "/v1/fast" => json_answer(fd, "200 OK", "", "{\"ok\":true}"),

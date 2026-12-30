@@ -145,8 +145,11 @@ pub fn check_secrets(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net
     let _ = fetch(p.port, "POST", "/v1/not-json", "", "ghp_plainSECRETaaaaaaaaaaaaaaaaaaaaaa1\r\nsk-ant-plainSECRETaaaaaaa")?
     let switched = fetch(p.port, "POST", "/v1/switched", "", OPENING)?
     need(switched.text().contains("switchSECRET"), "the field switch changed on the wire")?
-    let all = wait_records(log, 5)?
+    let blocks = fetch(p.port, "POST", "/v1/two-blocks", "", OPENING)?
+    need(blocks.text().contains("blockSECRET"), "the second block changed on the wire")?
+    let all = wait_records(log, 6)?
     need(all[4].redacted && all[4].body.is_none() && !read_file(log)?.contains("switchSECRET"), "a split token survived the field switch")?
+    need(all[5].redacted && all[5].body.is_none() && !read_file(log)?.contains("blockSECRET"), "a split token survived the block boundary")?
     u.seen.with { mut s => for h in s.heads { if h.contains("/v1/leaky") && !h.contains("headSECRETbbbb") { s.hangups = 99 } } }
     need(u.hangups() != 99, "the upstream did not get the real key")?
     let size = scan(log)? + scan(quota)?
@@ -157,7 +160,7 @@ pub fn check_secrets(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net
     need(kept.contains("\"input_tokens\":3") && kept.contains(MARK) && kept.contains(" now"), "redaction took more than the secret: $kept")?
     need((all[0].request ?? "").contains("\"role\":\"user\""), "the request was not kept")?
     need((std.sys.Fs.lstat(log) catch { e => fail flaw_io("no log", e) }).mode.to_u32() & 511 == 384, "others can read the log")?
-    "23 planted secrets in heads, queries, bodies, streams and split over events: 0 in $size bytes on disk, all delivered"
+    "24 planted secrets in heads, queries, bodies, streams and split over events: 0 in $size bytes on disk, all delivered"
 }
 
 @derive(std.Json)
@@ -218,6 +221,16 @@ pub fn check_damage(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net,
     for path in ["/v1/conflict", "/v1/invalid-reason"] {
         let rejected = fetch(p.port, "GET", path, "", "")?
         need(rejected.status == 502 && rejected.text().contains("bad_answer") && !rejected.head.contains("Injected"), "ambiguous upstream head passed through")?
+    }
+    {
+        // The upstream calls its own length a hop header. Without it the client could not tell where the answer ends.
+        let c = Client.connect(p.port)?
+        defer Client.close(move c)
+        for (path, body) in [("/v1/nominated", "hello"), ("/v1/nominated-empty", ""), ("/v1/nominated", "hello")] {
+            c.send(request("GET", path, "", "").view_of())?
+            let r = c.receive("GET")?
+            need(r.whole && r.text() == body && r.head.contains("Content-Length: ${body.len()}\r\n"), "$path lost its length: ${clip(r.head, 200)}")?
+        }
     }
     let fine = fetch(p.port, "POST", "/v1/messages", "", "{}")?
     same_count("the request after that", fine.status, 200)?
@@ -444,7 +457,7 @@ pub fn check_crowd(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, 
 }
 
 pub fn check_impostor(l: Lab) -> str
-    needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+    needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks, tls.Tls } fails { Flaw }
 {
     let i = Impostor.open()?
     defer Impostor.close(move i)
@@ -485,7 +498,7 @@ pub fn check_refusals(l: Lab) -> str needs { std.sys.Net, std.os.Libc, std.sys.P
         (["http", "--bogus", "--help"], "--bogus"), (["--version", "--bogus"], "--bogus"),
         (["http", "--log", "--upstream"], "--log"), (["mcp", "--log", "--"], "--log"),
         (["inspect", "log", "--record", "0"], "--record"), (["inspect", "log", "--tool"], "--tool"),
-        (["http", "--ready-file"], "--ready-file"), (["http", "--upstream", "http://x", "--ready-file", twice.clone(), "--log", twice.clone()], "--ready-file"),
+        (["http", "--ready-file"], "--ready-file"), (["http", "--upstream", "http://x", "--strict-replay"], "--replay"), (["mcp", "--strict-replay", "--", "cat"], "--replay"), (["http", "--upstream", "http://x", "--ready-file", twice.clone(), "--log", twice.clone()], "--ready-file"),
         (["inspect", "--limit="], "--limit"), (["http", "--upstream", ""], "--upstream"),
         (["stats", ""], "log"), (["inspect"], "log"), (["mcp", "--", ""], "COMMAND"),
     ]
@@ -574,4 +587,81 @@ pub fn check_launch(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net,
         std.time.sleep(std.time.millis(10))
     }
     fail Flaw { why: "the quota-only stream lost its usage" }
+}
+
+/// A run against a strict cassette, and what the proxy says about it at its end.
+priv fn strict_run(l: Lab, log: str, calls: Vec<str>) -> (Vec<Reply>, Ran) needs { std.sys.Net, std.os.Libc, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let p = l.serve(["--replay", log.clone(), "--strict-replay", "--max-loops", "0"])?
+    let port = p.port
+    let said = try {
+        let out: Vec<Reply> = []
+        for path in calls { out.push(fetch(port, "POST", path, "", "{}")?) }
+        out
+    }
+    let ended = Running.stop(move p)?
+    (said?, ended)
+}
+
+pub fn check_strict(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("log.jsonl")
+    {
+        let p = l.serve(["--upstream", u.url(), "--log", log.clone()])?
+        defer Running.kill(move p)
+        for path in ["/v1/fast", "/v1/fast", "/v1/messages"] { let _ = fetch(p.port, "POST", path, "", "{}")? }
+        let _ = wait_records(log, 3)?
+    }
+    let (exact, fine) = strict_run(l, log, ["/v1/fast", "/v1/messages", "/v1/fast"])?
+    for r in exact { same_count("a recorded answer", r.status, 200)? }
+    need(fine.code() == 0 && !fine.err.contains("strict"), "an exact run ended with ${fine.code()}: ${fine.err}")?
+    let (over, worn) = strict_run(l, log, ["/v1/fast", "/v1/fast", "/v1/fast", "/v1/messages"])?
+    need(over[2].status == 404 && over[2].text().contains("\"replay_exhausted\"") && over[2].head.contains("x-should-retry: false"), "a third request got ${over[2].status}")?
+    need(worn.code() == 1 && worn.err.contains("more often than recorded"), "a retry too many ended with ${worn.code()}: ${worn.err}")?
+    let (_, left) = strict_run(l, log, ["/v1/fast"])?
+    need(left.code() == 1 && left.err.contains("2 recorded answers were never asked for") && left.err.contains("POST /v1/messages"), "unused answers ended with ${left.code()}: ${left.err}")?
+    // An answer that was cut off has nothing to replay.
+    let cut = l.path("cut.jsonl")
+    {
+        let p = l.serve(["--upstream", u.url(), "--log", cut.clone()])?
+        defer Running.kill(move p)
+        let _ = fetch(p.port, "POST", "/v1/cut", "", "{}")?
+        let _ = wait_records(cut, 1)?
+    }
+    let (none, bare) = strict_run(l, cut, ["/v1/cut"])?
+    need(none[0].status == 404 && none[0].text().contains("\"replay_missing_body\"") && bare.code() == 1, "a cut answer got ${none[0].status}, exit ${bare.code()}")?
+    // The same promise for MCP, at the end of the input.
+    let tape = l.path("mcp.jsonl")
+    let live = l.run(["mcp", "--log", tape.clone(), "--", l.program.clone(), "mock-mcp"], script([call(1, "count", "{}"), call(2, "count", "{}")], false).view_of(), [])?
+    let same_again = l.run(["mcp", "--replay", tape.clone(), "--strict-replay"], script([call(1, "count", "{}"), call(2, "count", "{}")], false).view_of(), [])?
+    need(live.code() == 0 && same_again.code() == 0 && same_again.out == live.out, "an exact MCP session ended with ${same_again.code()}: ${same_again.err}")?
+    let more = l.run(["mcp", "--replay", tape.clone(), "--strict-replay"], script([call(1, "count", "{}"), call(2, "count", "{}"), call(3, "count", "{}")], false).view_of(), [])?
+    need(more.code() == 1 && more.out.contains("\"replay_exhausted\""), "a third MCP call ended with ${more.code()}")?
+    let fewer = l.run(["mcp", "--replay", tape.clone(), "--strict-replay"], script([call(1, "count", "{}")], false).view_of(), [])?
+    need(fewer.code() == 1 && fewer.err.contains("1 recorded answers were never asked for"), "an unused MCP answer ended with ${fewer.code()}: ${fewer.err}")?
+    "exact runs exit 0; a retry too many, an unused answer and a missing body exit 1 over HTTP and MCP"
+}
+
+/// All clients hold their connections at once, so each needs a place of its own.
+priv fn full_house(port: u16, count: u64) -> u64 needs { std.sys.Net, std.os.Libc } fails { Flaw } {
+    let clients: Vec<Client> = []
+    let served: u64 = 0
+    let failed: Option<Flaw> = try {
+        for _ in 0..count { clients.push(Client.connect(port)?) }
+        for i in 0..count { clients[i].send(request("POST", "/v1/echo", "", "$i").view_of())? }
+        for i in 0..count { if clients[i].receive("POST")?.text() == "{\"got\":\"$i\"}" { served += 1 } }
+        .None
+    } catch { e => .Some(e) }
+    for c in move clients { Client.close(move c) }
+    if failed is .Some(f) { fail f.clone() }
+    served
+}
+
+pub fn check_burst(l: Lab, u: Upstream) -> str needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let p = l.serve(["--upstream", u.url(), "--max-conns", "64", "--max-loops", "0"])?
+    defer Running.kill(move p)
+    for round in 1..4 {
+        same_count("clients served in burst $round", full_house(p.port, 64)?, 64)?
+        // The proxy frees a place when it sees the client leave.
+        std.time.sleep(std.time.millis(300))
+    }
+    "3 bursts of 64 clients on 64 places: no 503, and every place came back"
 }

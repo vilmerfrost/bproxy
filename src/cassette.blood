@@ -46,19 +46,36 @@ fn read_lines(path: str, each: ([u8]) -> Row) -> u64 needs { std.sys.Fs } fails 
     bad
 }
 
+/// Whether a take answers requests, and whether it has.
+@derive(Copy, Eq)
+priv enum Use { Never, Waiting, Played }
+
 /// Recorded answers by request. The same request asked twice gets its answers in the order of the recording,
-/// then the last one again.
+/// then the last one again. A strict cassette gives each answer once, and `verdict` tells what did not fit.
 pub struct Cassette {
     pub takes: Vec<Record> = [],
+    pub strict: bool = false,
+    priv uses: Vec<Use> = [],
     priv by_key: Map<str, Vec<u64>>,
     priv next: Map<str, u64>,
+    priv misses: u64 = 0,
+    priv exhausted: u64 = 0,
+    priv bodiless: u64 = 0,
 }
+
+/// Why a cassette has no answer. `code` is `replay_miss`, `replay_exhausted` or `replay_missing_body`.
+pub struct NoTake { pub code: str, pub why: str }
+
+pub const MISS: str = "the cassette has no answer to this request"
 
 pub fn Cassette.empty() -> Cassette { Cassette { by_key: Map.new<str, Vec<u64>>(), next: Map.new<str, u64>() } }
 
-pub fn Cassette.load(path: str, kind: str) -> Cassette needs { std.sys.Fs } fails { Trouble } {
+pub fn Cassette.load(path: str, kind: str, strict: bool) -> Cassette needs { std.sys.Fs } fails { Trouble } {
     let c = Cassette.empty()
-    let _ = read_log(path) { r => c.take(r, kind) }?
+    c.strict = strict
+    let bad = read_log(path) { r => c.take(r, kind) }?
+    // A lost line is a lost answer, so nobody could count on the rest.
+    if strict && bad > 0 { fail Trouble { why: "--strict-replay needs a whole cassette, and $bad of its lines cannot be read" } }
     if c.takes.is_empty() { fail Trouble { why: "the cassette holds nothing to replay for bproxy $kind" } }
     c
 }
@@ -68,19 +85,63 @@ priv fn Cassette.take(mut c: Cassette, r: Record, kind: str) {
     if r.kind != kind || r.loop_tripped { return }
     let at = c.takes.len()
     c.takes.push(r.clone())
-    if r.key.is_empty() || (kind == "http" && r.status == 0) { return }
+    // An attempt that got no answer counts as an occurrence too, but only a strict replay counts them.
+    let answers = !r.key.is_empty() && (kind != "http" || r.status != 0 || c.strict)
+    c.uses.push(if answers { .Waiting } else { .Never })
+    if !answers { return }
     let list = c.by_key.remove(r.key) ?? Vec.new<u64>()
     list.push(at)
     c.by_key.insert(r.key.clone(), move list)
 }
 
 /// The place in `takes` of the next answer to `key`.
-pub fn Cassette.play(mut c: Cassette, key: str) -> Option<u64> {
-    let .Some(list) = c.by_key.get_view(key) else { return .None }
+pub fn Cassette.play(mut c: Cassette, key: str) -> u64 fails { NoTake } {
+    let .Some(list) = c.by_key.get_view(key) else {
+        c.misses += 1
+        fail NoTake { code: "replay_miss", why: MISS }
+    }
     let turn = c.next.lookup(key) ?? 0
-    let at = list[std.num.min(turn, list.len() - 1)]
+    let count = list.len()
+    if c.strict && turn >= count {
+        c.exhausted += 1
+        fail NoTake { code: "replay_exhausted", why: "the cassette answers this request $count times, and this is one more" }
+    }
+    let at = list[std.num.min(turn, count - 1)]
     c.next.insert(key.clone(), turn + 1)
-    .Some(at)
+    c.uses[at] = .Played
+    if c.strict && missing_body(c.takes[at]) is .Some(why) {
+        c.bodiless += 1
+        fail NoTake { code: "replay_missing_body", why }
+    }
+    at
+}
+
+/// Why a strict replay cannot repeat this answer.
+priv fn missing_body(r: Record) -> Option<str> {
+    if r.body is .None && r.body_base64 is .None {
+        if !r.body_omitted.is_empty() { return .Some(r.body_omitted.clone()) }
+        return if r.res_bytes > 0 { .Some("the record says ${r.res_bytes} bytes but holds none") } else { .None }
+    }
+    if taken_body(r) is .Err(why) { .Some(why) } else { .None }
+}
+
+/// What kept a strict replay from matching its recording, or `None`. Always `None` without strict replay.
+pub fn Cassette.verdict(c: Cassette) -> Option<str> {
+    if !c.strict { return .None }
+    let faults: Vec<str> = []
+    let unused: u64 = 0
+    let named: Vec<str> = []
+    for i in 0..c.takes.len() {
+        if c.uses[i] != .Waiting { continue }
+        unused += 1
+        // Standard error never shows a query.
+        if named.len() < 3 { named.push(clip("${c.takes[i].method} ${c.takes[i].target.split("?")[0]}".trim().clone(), 80)) }
+    }
+    if unused > 0 { faults.push("$unused recorded answers were never asked for (${std.text.join(named, ", ")}${if unused > named.len() { ", ..." } else { "" }})") }
+    if c.misses > 0 { faults.push("${c.misses} requests are not in the cassette") }
+    if c.exhausted > 0 { faults.push("${c.exhausted} requests came more often than recorded") }
+    if c.bodiless > 0 { faults.push("${c.bodiless} answers have no body to replay") }
+    if faults.is_empty() { .None } else { .Some("strict replay failed: ${std.text.join(faults, "; ")}") }
 }
 
 /// The recorded body, or why there is none.

@@ -306,13 +306,13 @@ test "a cassette answers in the order of the recording" {
         }
         text.push_str("{\"half\":")
         std.sys.Fs.write_atomic(path, text.view_of())?
-        let c = Cassette.load(path, "http")?
+        let c = Cassette.load(path, "http", false)?
         let key = cassette_key("POST", "/v1/x?key=sk-ant-otherkey1", "")
         let said: Vec<str> = []
-        for _ in 0..3 { if c.play(key) is .Some(at) && taken_body(c.takes[at]) is .Ok(b) { said.push(text_of(b)) } }
+        for _ in 0..3 { if (try c.play(key)) is .Ok(at) && taken_body(c.takes[at]) is .Ok(b) { said.push(text_of(b)) } }
         assert said == ["answer 0", "answer 2", "answer 2"]
-        assert c.play("none") is .None
-        assert (try Cassette.load(path, "mcp")).is_err()
+        assert (try c.play("none")).is_err() && c.verdict() is .None
+        assert (try Cassette.load(path, "mcp", false)).is_err() && (try Cassette.load(path, "http", true)).is_err()
         assert stats_of(path)?.bad_lines == 1
     }
 }

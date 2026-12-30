@@ -170,8 +170,20 @@ pub fn clean_json(d: [u8], mut c: Cleaned) -> bool {
     true
 }
 
+/// Marks the end of what is spelled so far as the possible start of a token.
+priv fn Cleaned.begin_piece(mut c: Cleaned, piece: str) {
+    let at = c.spelled.len()
+    if c.starts.is_empty() || c.starts[c.starts.len() - 1] != at { c.starts.push(at) }
+    if c.last_key != piece { c.last_key = piece.clone() }
+}
+
 priv fn clean_string(raw: [u8], piece: str, mut c: Cleaned) {
-    if raw.len() <= 2 { c.out.push_bytes(raw); return }
+    if raw.len() <= 2 {
+        c.out.push_bytes(raw)
+        // `"text":""` opens a new block. Its words do not continue the block before, even under the same key.
+        if !piece.is_empty() { c.begin_piece(piece) }
+        return
+    }
     let plain = try { std.json.Cursor.new(raw).as_str()? } catch { std.json.Bad { .. } => text_of(raw) }
     let clean = clean_text(plain)
     if clean == plain { c.out.push_bytes(raw) } else {
@@ -183,7 +195,7 @@ priv fn clean_string(raw: [u8], piece: str, mut c: Cleaned) {
     if !piece.is_empty() {
         // A field switch starts a new word. Keep the original concatenation too,
         // so a token split between two different keys still cannot escape.
-        if piece != c.last_key { c.starts.push(c.spelled.len()); c.last_key = piece.clone() }
+        if piece != c.last_key { c.begin_piece(piece) }
         c.spelled.push_str(plain)
         c.ends.push(c.spelled.len())
     }

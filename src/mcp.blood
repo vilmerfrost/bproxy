@@ -17,6 +17,8 @@ pub struct McpPlan {
     pub window_ns: u64 = 300_000_000_000,
     /// Messages larger than this pass unread and unrecorded.
     pub capture: u64 = 16_777_216,
+    /// Each recorded answer once, and a failed exit if the session and the cassette differ.
+    pub strict_replay: bool = false,
 }
 
 /// The one call that Blood's std has no name for.
@@ -322,7 +324,7 @@ priv fn Tap.finish(move t: Tap) -> u8 needs { std.sys.Process, std.sys.Poll } {
 
 /// Answers from a cassette. No server is started.
 pub fn replay_mcp(plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
-    let tape = Cassette.load(path, "mcp")?
+    let tape = Cassette.load(path, "mcp", plan.strict_replay)?
     let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
     defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
     let outbox = std.sync.Channel.new<Note>(4096)
@@ -335,6 +337,7 @@ pub fn replay_mcp(plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Clock, s
         std.tasks.Task.join_ok(move recorder)
     }
     if failed is .Some(e) && !(e.kind is .BrokenPipe) { fail io_trouble("the replay broke off", e) }
+    if tape.verdict() is .Some(why) { fail Trouble { why } }
 }
 
 priv fn replay_all(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<Note>) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
@@ -354,21 +357,26 @@ priv fn replay_all(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<N
 priv fn replay_one(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<Note>, p: Piece, r: Rpc, framed: bool, t0: u64)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {
-    let error = "replay_miss"
-    let omitted = "the cassette has no answer to this request"
+    let code = "replay_miss"
+    let error = ""
+    let omitted = MISS.clone()
     let answer: Option<std.bytes.Bytes> = .None
-    if tape.play(rpc_key(p.json())) is .Some(at) {
-        // Notifications that came right before this answer come again.
-        let from = at
-        while from > 0 && tape.takes[from - 1].from == "server" && tape.takes[from - 1].method.starts_with("notifications/") { from -= 1 }
-        for i in from..at { if tape.takes[i].body is .Some(text) { std.sys.Stdio.write_out(frame_message(text, framed).view_of())? } }
-        match taken_body(tape.takes[at]) {
-            .Ok(body) => { if !body.is_empty() { answer = .Some(with_id(body, r.id)); error = tape.takes[at].error.clone(); omitted = "" } },
-            .Err(why) => { omitted = why },
-        }
+    match try tape.play(rpc_key(p.json())) {
+        .Ok(at) => {
+            // Notifications that came right before this answer come again.
+            let from = at
+            while from > 0 && tape.takes[from - 1].from == "server" && tape.takes[from - 1].method.starts_with("notifications/") { from -= 1 }
+            for i in from..at { if tape.takes[i].body is .Some(text) { std.sys.Stdio.write_out(frame_message(text, framed).view_of())? } }
+            match taken_body(tape.takes[at]) {
+                .Ok(body) => { if !body.is_empty() { answer = .Some(with_id(body, r.id)); error = tape.takes[at].error.clone() } },
+                .Err(why) => { omitted = why },
+            }
+        },
+        .Err(none) => { code = none.code.clone(); omitted = none.why.clone() },
     }
+    if answer.is_none() { error = code.clone() }
     let out = answer ?? std.bytes.Bytes.from_vec(std.bytes.of_str(
-        "{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"error\":{\"code\":-32051,\"message\":${json_text("bproxy replay: $omitted")},\"data\":{\"code\":\"replay_miss\"}}}"))
+        "{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"error\":{\"code\":-32051,\"message\":${json_text("bproxy replay: $omitted")},\"data\":{\"code\":\"$code\"}}}"))
     std.sys.Stdio.write_out(frame_message(out.view_of(), framed).view_of())?
     note(outbox, plan, RpcNote {
         at_ns: std.time.wall_ns(), from: "exchange", method: r.method.clone(), tool: r.tool.clone(), request: record_piece(plan, p), response: if plan.recorder.is_idle() { [] } else { out.view_of().to_vec() },

@@ -1,0 +1,225 @@
+namespace bproxy
+
+// Tests that hold sockets, shared counters and whole cassettes. Each one stands for a fault that was fixed.
+
+/// Ends an accept loop from inside a test, without a signal to the test runner.
+layer StopWhen(stop: Atomic<bool>): std.sys.Signals needs { std.sys.Signals } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if stop.load(std.sync.Ordering.Acquire) { .Some(.Term) } else { std.sys.Signals.try_recv(w)? }
+    }
+    ..
+}
+
+pub linear struct Pair { near: std.os.Fd, far: std.os.Fd }
+
+priv fn pair() -> Pair needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move far)
+    let near = std.sys.Net.accept(listener)?
+    Pair { near: move near, far: move far }
+}
+
+priv fn Pair.close(move p: Pair) needs { std.sys.Net } {
+    let Pair { near, far } = move p
+    std.sys.Net.close_quiet(move near)
+    std.sys.Net.close_quiet(move far)
+}
+
+test "a slow reader is waited for on the shared poller while the upstream has data ready" {
+    provide { std.sys.Host } {
+        let client = pair()?
+        defer Pair.close(move client)
+        let upstream = pair()?
+        defer Pair.close(move upstream)
+        std.sys.Net.set_nonblocking(client.near, true)?
+        std.sys.Net.send(upstream.far, "ready")?
+        let w = Watch.open(client.near)?
+        defer w.close()
+        w.attach(upstream.near.borrow().raw_fd())?
+        let block = std.bytes.Bytes.zeroed(65_536)
+        // The upstream must not end these waits, or a slow reader costs a whole core. The system goes on moving
+        // bytes for a moment after it refused some, so the socket may need more than one filling.
+        let full = false
+        for _ in 0..50 {
+            while (try std.sys.Net.send_vectored2(client.near, block.view_of(), block.view_range(0, 0))).is_ok() {}
+            let began = std.perf.now_ns()
+            if !w.await_client(60 * NS_PER_MS)? { full = std.perf.now_ns() - began >= 50 * NS_PER_MS; break }
+        }
+        assert full
+        std.sys.Net.set_nonblocking(client.far, true)?
+        let got = std.bytes.Bytes.new()
+        while true {
+            got.clear()
+            if (try std.sys.Net.recv_upto(client.far, mut got, 65_536)).is_err() { break }
+        }
+        assert w.await_client(NS_PER_S)?
+        // Afterwards both sides are heard again.
+        assert w.wait(NS_PER_S).upstream
+        std.sys.Net.send(client.far, "x")?
+        let both = w.wait(NS_PER_S)
+        assert both.upstream || both.client
+        w.detach()
+        assert w.wait(NS_PER_S).client
+        w.listen_client(false)
+        assert !w.wait(20 * NS_PER_MS).client
+    }
+}
+
+test "a client that finds no room at the door gives its place back" {
+    provide { std.sys.Host } {
+        let desk = Desk.new(HttpPlan { listen: std.sys.SocketAddr.localhost(0), max_conns: 1 }, .None)?
+        defer Desk.close(move desk)
+        let door = std.sync.Channel.new<std.os.Fd>(desk.plan.max_conns)
+        defer { std.sync.Channel.close_drain(move door) { move fd => std.sys.Net.close_quiet(move fd) } }
+        let _ = desk.open.fetch_add(2, std.sync.Ordering.AcqRel)
+        let Pair { near: first, far: one } = pair()?
+        defer std.sys.Net.close_quiet(move one)
+        assert desk.hand_over(door, move first)
+        let Pair { near: second, far: two } = pair()?
+        defer std.sys.Net.close_quiet(move two)
+        assert !desk.hand_over(door, move second)
+        assert desk.open.load(std.sync.Ordering.Acquire) == 1
+        let said = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(two, mut said, 4096)?
+        assert text_of(said.view_of()).starts_with("HTTP/1.1 503 ")
+    }
+}
+
+priv fn burst(port: u16, clients: u64, right: Atomic<u64>, refused: Atomic<u64>, waiting: Atomic<u64>) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..clients {
+            tasks.push(fork {
+                // Nobody dials before all are there.
+                let _ = waiting.fetch_add(1, std.sync.Ordering.AcqRel)
+                let until = std.sys.Clock.now() + 10 * NS_PER_S
+                while waiting.load(std.sync.Ordering.Acquire) < clients && std.sys.Clock.now() < until {
+                    if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+                }
+                if (try fetch(port, "POST", "/v1/echo", "", "client $i")) is .Ok(r) {
+                    if r.status == 503 { let _ = refused.fetch_add(1, std.sync.Ordering.AcqRel) }
+                    if r.text() == "{\"got\":\"client $i\"}" { let _ = right.fetch_add(1, std.sync.Ordering.AcqRel) }
+                }
+            })
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Three bursts of 64 against a real accept loop. Answers whether every place was free again after each.
+priv fn three_bursts(desk: Desk, u: Upstream, listener: std.os.Fd, signals: std.sys.SignalWatcher, stop: Atomic<bool>, right: Atomic<u64>, refused: Atomic<u64>) -> bool
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.os.Libc, std.tasks.Tasks, tls.Tls,
+    } fails { std.sys.IoError }
+{
+    let port = std.sys.Net.local_port(listener)?
+    let held = Atomic.new(0u64)
+    provide { StopWhen(stop) } {
+        scope {
+            let upstream = fork { u.work() }
+            let clients = fork {
+                for _ in 0..3 {
+                    let waiting = Atomic.new(0u64)
+                    burst(port, 64, right, refused, waiting)
+                    // A place is free once the proxy has seen the client leave.
+                    let until = std.sys.Clock.now() + 5 * NS_PER_S
+                    while desk.open.load(std.sync.Ordering.Acquire) > 0 && std.sys.Clock.now() < until {
+                        if (try std.tasks.sleep(std.time.millis(1))).is_err() { break }
+                    }
+                    let _ = held.fetch_add(desk.open.load(std.sync.Ordering.Acquire), std.sync.Ordering.AcqRel)
+                }
+                stop.store(true, std.sync.Ordering.Release)
+            }
+            // A signal watcher stays with its thread, so the loop runs on this one.
+            let ran = try accept_until_signal(desk, listener, signals)
+            std.tasks.Task.join_ok(move clients)
+            u.end()
+            std.tasks.Task.join_ok(move upstream)
+            ran?
+        }
+    }
+    held.load(std.sync.Ordering.Acquire) == 0
+}
+
+test "64 clients at the same instant are all served, and every place is free afterwards" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, tls.Disabled } {
+        let u = Upstream.open()?
+        defer Upstream.close(move u)
+        let plan = HttpPlan { listen: std.sys.SocketAddr.localhost(0), origin: .Some(parse_origin(u.url())?), max_loops: 0, max_conns: 64 }
+        let desk = Desk.new(plan, .None)?
+        defer Desk.close(move desk)
+        let listener = std.sys.Net.listen(plan.listen, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let signals = std.sys.Signals.open([.Hup])?
+        defer { tolerate(try std.sys.Signals.close(move signals)) }
+        let right = Atomic.new(0u64)
+        let refused = Atomic.new(0u64)
+        assert three_bursts(desk, u, listener, signals, Atomic.new(false), right, refused)?
+        assert refused.load(std.sync.Ordering.Acquire) == 0
+        assert right.load(std.sync.Ordering.Acquire) == 192
+        assert desk.open.load(std.sync.Ordering.Acquire) == 0
+    }
+}
+
+test "a strict cassette counts occurrences, names what is missing and what is left" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("tape.jsonl")?
+        let text = std.bytes.Bytes.new()
+        for (target, status, body, omitted) in [("/a", 200u64, "one", ""), ("/a", 200u64, "two", ""), ("/cut", 200u64, "", "the answer was cut off"),
+            ("/none", 204u64, "", ""), ("/down", 0u64, "", "no answer came"), ("/left?q=private", 200u64, "x", "")] {
+            let x = Exchange { method: "GET", target: target.clone(), status, omitted: omitted.clone(), kept: std.bytes.Bytes.from_vec(std.bytes.of_str(body)), res_bytes: body.len() }
+            text.push_bytes(record_line(web_record(move x, false)).view_of())
+        }
+        std.sys.Fs.write_atomic(path, text.view_of())?
+        let c = Cassette.load(path, "http", true)?
+        let codes: Vec<str> = []
+        for target in ["/a", "/a", "/a", "/cut", "/none", "/down", "/new"] {
+            let code = match try c.play(cassette_key("GET", target, "")) { .Ok(at) => (c.takes[at].body ?? "empty").clone(), .Err(none) => none.code.clone() }
+            codes.push(move code)
+        }
+        assert codes[0] == "one" && codes[1] == "two" && codes[2] == "replay_exhausted" && codes[3] == "replay_missing_body"
+        assert !codes[4].starts_with("replay_") && codes[5] == "replay_missing_body" && codes[6] == "replay_miss"
+        let why = c.verdict() ?? ""
+        assert why.contains("1 recorded answers were never asked for (GET /left)") && !why.contains("private") && why.contains("1 requests are not in the cassette")
+        assert why.contains("1 requests came more often than recorded") && why.contains("2 answers have no body to replay")
+        // The usual replay is as forgiving as before.
+        let loose = Cassette.load(path, "http", false)?
+        for _ in 0..3 { let _ = loose.play(cassette_key("GET", "/a", ""))? }
+        assert loose.verdict() is .None
+        // Whole and in full: nothing to say.
+        std.sys.Fs.write_atomic(path, record_line(web_record(Exchange { method: "GET", target: "/a", status: 200 }, false)).view_of())?
+        let exact = Cassette.load(path, "http", true)?
+        assert exact.verdict().is_some()
+        let _ = exact.play(cassette_key("GET", "/a", ""))?
+        assert exact.verdict() is .None
+    }
+}
+
+test "an upstream cannot take the length away with a Connection header" {
+    for (text, method, want) in [
+        ("HTTP/1.1 200 OK\r\nConnection: Content-Length, X-Hop\r\nContent-Length: 5\r\nX-Hop: 1\r\n\r\n", "GET", "Content-Length: 5\r\n"),
+        ("HTTP/1.1 200 OK\r\nConnection: content-length\r\ncontent-length: 0\r\n\r\n", "GET", "content-length: 0\r\n"),
+        ("HTTP/1.1 200 OK\r\nConnection: content-length\r\nContent-Length: 500\r\n\r\n", "HEAD", "Content-Length: 500\r\n"),
+    ] {
+        let h = parse_response(text)?
+        let out = text_of(answer_head(h, response_framing(h, method)?, false, true).view_of())
+        assert out.contains(want) && !out.contains("X-Hop") && out.ends_with("Connection: keep-alive\r\n\r\n")
+    }
+}
+
+test "an empty text opens a new block even when the key stays the same" {
+    let opened = event("{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+    for prefix in ["Bearer ", "sk-1234", "hf_", "gsk_", "xai-"] {
+        let first = claude_delta("Done")
+        let start = claude_delta(prefix)
+        let end = claude_delta("SECRETabcdefghijklmnopqrstuv")
+        assert clean_body("$opened$first$opened$start$end", true).is_none()
+    }
+    assert clean_body("$opened${claude_delta("Done")}$opened${claude_delta("safe text")}", true).is_some()
+    // A token that goes on behind the boundary is still one token.
+    assert clean_body("${claude_delta("sk-123")}$opened${claude_delta("SECRET456789")}", true).is_none()
+}

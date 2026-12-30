@@ -1,10 +1,10 @@
-# bproxy v1.0.1
+# bproxy v1.1.0
 
 A local flight recorder and circuit breaker for agent traffic: LLM APIs over HTTP, and MCP servers over stdio.
-Pure Blood `0.0.26`; no Python. macOS (arm64) and Linux (x86_64).
+Written in Blood `0.0.28`, without Python. TLS comes from a linked AWS-LC. macOS (arm64) and Linux (x86_64).
 
 Use this instead of unmonitored HTTP/MCP calls. Run `bproxy --help` or add `--help` to any command for an example,
-the off switch and exit codes. `bproxy --version` prints `bproxy 1.0.1`.
+the off switch and exit codes. `bproxy --version` prints `bproxy 1.1.0`.
 
 ```sh
 bproxy http --upstream https://api.anthropic.com --log llm.jsonl --quota-out quota.json
@@ -25,11 +25,13 @@ bproxy inspect llm.jsonl --errors-only --json
 
 ## Build
 
-You need Blood `0.0.26` and Clang 16 or newer.
+You need Blood `0.0.28` and Clang 16 or newer.
 
 ```sh
 blood pkg fetch && blood build --release -o ./bproxy
 ```
+
+`blood pkg fetch` also downloads the static AWS-LC archive for your platform and checks its SHA-256.
 
 ## `bproxy http`
 
@@ -45,6 +47,7 @@ blood pkg fetch && blood build --release -o ./bproxy
 | `--max-loops N`, `--loop-window SECS` | Repeats before the breaker trips (6, 0 turns it off) within this time (300) |
 | `--loop-status CODE` | 508 or 429 for a tripped request. Default 508 |
 | `--replay FILE` | Answers from a cassette. Nothing is sent anywhere |
+| `--strict-replay` | With `--replay`: each recorded answer once, and exit 1 if the run and the cassette differ. See [Strict replay](#strict-replay) |
 | `--max-body`, `--max-capture`, `--timeout`, `--max-conns` | 64 MiB per request, 16 MiB kept per answer, 600 s of silence, 128 connections |
 
 Use `--listen 127.0.0.1:0 --ready-file ready.json` for automated launches. A successful bind writes
@@ -56,13 +59,14 @@ bproxy adds nothing to a request but `Accept-Encoding: identity`, because a comp
 replaces `Host`, drops the headers that belong to one connection, and passes everything else on as it came.
 
 Errors of its own look like the provider's: `{"type":"error","error":{"type":"<code>",...},"bproxy":{...}}` with an
-`x-bproxy` header. The codes are `loop_detected`, `replay_miss` (404), `upstream_unreachable` and `upstream_broke_off` (502),
+`x-bproxy` header. The codes are `loop_detected`, `replay_miss` (404),
+with `--strict-replay` also `replay_exhausted` and `replay_missing_body` (404), `upstream_unreachable` and `upstream_broke_off` (502),
 `bad_answer` (502 for an invalid upstream response head), `upstream_timeout` (504), `body_too_large` (413), `head_too_large` (431), `bad_request` (400) and `upgrade_unsupported` (501).
 
 ## `bproxy mcp`
 
 ```sh
-bproxy mcp [--log FILE] [--max-loops N] [--loop-window SECS] [--replay FILE] [--max-capture BYTES] -- COMMAND [ARGS...]
+bproxy mcp [--log FILE] [--max-loops N] [--loop-window SECS] [--replay FILE [--strict-replay]] [--max-capture BYTES] -- COMMAND [ARGS...]
 ```
 
 Put it in front of the server command in the client's configuration. Messages may stand on lines of their own or behind
@@ -120,6 +124,23 @@ A replay sends what the log holds. If something was redacted, the replay has `[R
 `"redacted":true`. A recorded stream comes back at once, not at its old pace. An answer that was cut off, was larger than
 `--max-capture`, or held a secret spread over several events has no body to replay; `body_omitted` says why.
 
+### Strict replay
+
+The usual replay forgives: it repeats the last answer when a client asks once more. Add `--strict-replay` to `http` or `mcp`
+when a test has to prove that a run makes exactly the recorded requests. It then works like this:
+
+- Each recorded answer is given once, in the order of the recording for that request. Different requests may come in any order.
+- One request too many gets `replay_exhausted`. The last answer is never repeated.
+- An answer without a body to replay, because it was cut off, too large or withheld, gets `replay_missing_body` with the reason.
+  A recorded attempt that got no answer counts as such an occurrence too.
+- At the end bproxy checks that every answer was asked for. HTTP ends with SIGTERM or SIGINT, MCP with the end of its input.
+  Anything unused, missed, exhausted or without a body gives exit 1 and one line on standard error that counts each kind and names up
+  to three unused requests.
+- A cassette with a line that cannot be read is refused at the start, because a lost line is a lost answer.
+
+HTTP errors have status `404` and `x-should-retry: false`. MCP errors have code `-32051` and the name in `data.code`. The breaker
+works during a replay as well. Pass `--max-loops 0` if the run repeats itself on purpose.
+
 ## What is redacted
 
 Everything passes through [`bsafe`](https://github.com/vilmerfrost/bsafe) and a second pass of its own before it is written.
@@ -130,7 +151,8 @@ Everything passes through [`bsafe`](https://github.com/vilmerfrost/bsafe) and a 
 - **Bodies, paths and errors** lose values under secret names (`password`, `api_key`, ...) and tokens of a known shape: `sk-`,
   `ghp_`, `gho_`, `github_pat_`, `glpat-`, `xox?-`, `AKIA`, `AIza`, `Bearer ...` and more. JSON stays JSON.
 - JSON field names are decoded before matching. A secret field loses its entire value, including any nested object or array.
-- **A token spread over several stream events** causes the recorder to omit the body. Detection follows field changes such as `thinking` to `text`.
+- **A token spread over several stream events** causes the recorder to omit the body. Detection follows field changes such as
+  `thinking` to `text`, and new blocks that open with an empty text.
 
 **This has limits.** A password in a sentence, or a key of a shape nobody knows, looks like any other word and is logged. Logs hold
 prompts and answers. Treat them as private.
@@ -161,9 +183,16 @@ machine, over loopback, with log and quota on.
 | bproxy's own time per HTTP request, p50 / p95 | 3 to 6 / 6 to 13 µs | 7 to 9 / 16 to 18 µs |
 | bproxy's own time per MCP call, p50 / p95 | 1 / 2 to 4 µs | 5 to 6 / 6 to 11 µs |
 
+The table dates from 1.0.1. Version 1.1.0 stayed within the macOS range for its own time. On shared Linux virtual machines it added
+21 to 43 µs at the median, and 99 µs in one run on a busy one. The 95th percentile there follows the load of the machine.
+
 The breaker reads top-level request fields in one pass and reuses the whole-request fingerprint. With `--max-loops 0`,
 it skips message indexing and fingerprinting. The recorder handles cleaning, cassette hashing and disk writes.
 Without a log, SSE usage is read event by event and the recorder queue holds no request or response bodies.
+
+Each client connection has one poller for as long as it lives. While a slow client holds up an answer, the poller waits for
+that client only, and a stream that stays blocked changes no registration between waits. The queue between the accept loop and the connection
+tasks holds `--max-conns` clients, so a burst up to that limit gets no `503`.
 
 The proxy caches upstream addresses for 60 seconds, tries the last working address first, and refreshes after a failed
 cached list. Intermediate addresses get 250 ms each. TLS uploads use body slices of at most 64 KiB. Idle connections
@@ -172,9 +201,10 @@ to finish before cancelling socket waits.
 
 ## Limits
 
-- **TLS to the upstream is young.** It is Blood's own `tls` package, an early pre-alpha that nobody has audited. It checks
-  certificates against the roots of the system, and torture check 13 proves that a false one gets no key. If that is not
-  enough for you, run a TLS client you trust, such as `stunnel`, and give bproxy its `http://` address.
+- **TLS to the upstream is young.** The engine is [AWS-LC](https://github.com/aws/aws-lc), linked into the program, so no system
+  OpenSSL is needed. Blood's `tls`, `tls.io` and `tls.awslc` packages around it are an early pre-alpha that nobody has audited.
+  bproxy speaks TLS 1.3 only. It checks certificates against the roots of the system, and torture check 13 proves that a false
+  one gets no key. If that is not enough for you, run a TLS client you trust, such as `stunnel`, and give bproxy its `http://` address.
 - **A request is read whole before it goes out**, because the breaker has to see it first. Answers stream.
 - HTTP/1.1 only: no HTTP/2, WebSockets or `CONNECT`.
 - Only loopback addresses are served, without a password. Every local process can use the proxy, with its own key.
@@ -200,9 +230,10 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 1. Bytes in both directions: chunks, `HEAD`, early hints, pipelining, 64 MiB
 2. Live event streams, time to first token, tokens of two dialects
 3. Added latency under 1 ms
-4. 23 secrets in headers, queries, bodies and streams: none on the disk
+4. 24 secrets in headers, queries, bodies and streams, also split over events and blocks: none on the disk
 5. Rate limits, atomic 0600 snapshot, 429
-6. Damaged, cut and silent streams, conflicting response lengths and invalid status lines
+6. Damaged, cut and silent streams, conflicting response lengths, invalid status lines and a
+   `Connection` header that names `Content-Length`
 7. Tool loops, provider failures and filtered inspection
 8. HTTP replay, byte for byte, offline
 9. Size and connection limits, request smuggling
@@ -210,7 +241,7 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 11. Shutdown with a running stream, an idle client and one that never reads
 12. 24 clients at once
 13. A false certificate gets no key
-14. Help, version, 28 invalid command lines, a dead upstream and `BPROXY_OFF=1`
+14. Help, version, 30 invalid command lines, a dead upstream and `BPROXY_OFF=1`
 15. `stats`, `inspect`, `doctor`, and a log that a crash cut off
 16. MCP bytes in both framings, junk and exit status included
 17. MCP requests from both sides
@@ -224,10 +255,12 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 25. A private launch receipt, port conflicts, quota validation, large uploads and quota-only streaming
 26. A 4 MiB MCP call, a second call and EOF with a slow reader
 27. A 256 KiB TLS upload and connection reuse after a KeyUpdate
+28. Strict replay over HTTP and MCP: exact runs, a retry too many, unused answers and a missing body
+29. Three bursts of 64 clients on 64 places, without a 503
 
 ## Local telemetry
 
-`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.2.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.
@@ -237,13 +270,14 @@ The log defaults to `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or
 `~/.cache/bloodtools/telemetry.jsonl`. Set `BLOODTOOLS_TELEMETRY_FILE` to
 choose a file. Set `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1`
 to disable recording, including in sensitive project directories.
+`BLOODTOOLS_TELEMETRY_MODEL`, `BLOODTOOLS_TELEMETRY_ACCOUNT` and `BLOODTOOLS_TELEMETRY_PROVIDER` add short names to each line.
 
 ## Dependencies
 
 | Package | Source | For |
 |---|---|---|
-| `bsafe` | Git, commit `bd21c96f58007b7b8d8dda26775241bd849f531b`, `caps: [.Fs]` | Redaction |
-| `tls`, `tls.io` | Blood `0.0.26` | `https` upstreams |
-| `btelemetry` | Git, commit `eadbecc12be38da4d1345de07addf2e2ac8194b0` | Local CLI metrics |
+| `bsafe` 0.2.0 | Git, commit `839f35092bdcdc82355c5e0a6dfef49075e0d879`, `caps: [.Fs]` | Redaction |
+| `tls`, `tls.io`, `tls.awslc` | Blood `0.0.28`. `tls.awslc` links a pinned static AWS-LC archive | `https` upstreams |
+| `btelemetry` 0.2.0 | Git, commit `ad4e056526c23d89d77528fbc64b3ecd3861dc85` | Local CLI metrics |
 
 MIT license, see [LICENSE](LICENSE).

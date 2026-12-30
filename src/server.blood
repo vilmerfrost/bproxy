@@ -43,8 +43,20 @@ priv fn turn_away(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
+/// Puts a counted client at the door. One that does not fit gives its place back before it is refused.
+fn Desk.hand_over(desk: Desk, door: std.sync.Channel<std.os.Fd>, move client: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    match door.try_send(move client) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel)
+            turn_away(move item)
+            false
+        },
+    }
+}
+
 priv fn answer_door(desk: Desk, door: std.sync.Channel<std.os.Fd>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls }
 {
     match try door.recv() { .Ok(client) => serve(desk, move client), .Err(_) => () }
 }
@@ -58,7 +70,7 @@ priv fn reap(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.
 
 /// Takes connections until a signal comes. The caller owns the listener and prints where it listens.
 pub fn accept_until_signal(desk: Desk, listener: std.os.Fd, signals: std.sys.SignalWatcher)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Signals, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError }
 {
     std.sys.Net.set_nonblocking(listener, true)?
     let poller = std.sys.Poll.open()?
@@ -67,7 +79,7 @@ pub fn accept_until_signal(desk: Desk, listener: std.os.Fd, signals: std.sys.Sig
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
     }
-    let door = std.sync.Channel.new<std.os.Fd>(0)
+    let door = std.sync.Channel.new<std.os.Fd>(desk.plan.max_conns)
     defer { std.sync.Channel.close_drain(move door) { move fd => std.sys.Net.close_quiet(move fd) } }
     scope {
         let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
@@ -88,11 +100,7 @@ pub fn accept_until_signal(desk: Desk, listener: std.os.Fd, signals: std.sys.Sig
                 }
                 // A task cannot take a socket along. It finds one at the door; there is one for each.
                 tasks = reap(move tasks)
-                match door.try_send(move fd) {
-                    .Ok(_) => tasks.push(fork { answer_door(desk, door) }),
-                    .Err(.Full { item }) => turn_away(move item),
-                    .Err(.Closed { item }) => turn_away(move item),
-                }
+                if desk.hand_over(door, move fd) { tasks.push(fork { answer_door(desk, door) }) }
             }
         }
         // Answers on their way may finish. Everything else is cut off by the end of the scope.
@@ -121,11 +129,11 @@ fn check_quota_path(path: str) needs { std.sys.Fs } fails { Trouble } {
 
 /// Runs the proxy: a recorder beside the connections, and the recorder ends last.
 pub fn run_http(plan: HttpPlan, replay: str, signals: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, tls.Tls }
     fails { Trouble }
 {
     check_quota_path(plan.recorder.quota_out)?
-    let tape: Option<Cassette> = if replay.is_empty() { .None } else { .Some(Cassette.load(replay, "http")?) }
+    let tape: Option<Cassette> = if replay.is_empty() { .None } else { .Some(Cassette.load(replay, "http", plan.strict_replay)?) }
     let desk = Desk.new(plan, move tape)?
     defer Desk.close(move desk)
     let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
@@ -154,4 +162,6 @@ pub fn run_http(plan: HttpPlan, replay: str, signals: std.sys.SignalWatcher)
     if failed is .Some(e) { fail io_trouble("the proxy stopped", e) }
     let trips = desk.breaker.with { mut b => b.trips }
     std.sys.Stdio.eprintln("bproxy http: stopped, $trips loops broken")
+    let verdict = desk.cassette.with { mut c => c.verdict() }
+    if verdict is .Some(why) { fail Trouble { why } }
 }

@@ -23,6 +23,8 @@ pub struct HttpPlan {
     pub capture: u64 = 16_777_216,
     pub timeout_ns: u64 = 600_000_000_000,
     pub max_conns: u64 = 128,
+    /// Each recorded answer once, and a failed exit if the run and the cassette differ.
+    pub strict_replay: bool = false,
 }
 
 /// What all connections share.
@@ -81,15 +83,8 @@ priv fn Seat.say(mut s: Seat, d: [u8]) -> bool needs { std.sys.Net, std.sys.Poll
             .Ok(0) => return false,
             .Ok(n) => { at += n },
             .Err(e) if e.kind is .WouldBlock => {
-                // Wait only on the slow reader. The upstream may already have more data.
-                let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
-                defer { tolerate(try std.sys.Poll.close(mut poll)) }
-                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
-                let ready = try {
-                    std.sys.Poll.register_fd(mut poll, s.client.borrow(), std.sys.Token { raw: CLIENT }, std.sys.Interest.of(.Writable))?
-                    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(NS_PER_S))?
-                }
-                if ready.is_err() { return false }
+                // A second without room is no failure. The loop looks for a shutdown in between.
+                if (try s.watch.await_client(NS_PER_S)).is_err() { return false }
             },
             .Err(_) => return false,
         }
@@ -116,7 +111,7 @@ priv fn Seat.refuse_plain(mut s: Seat, status: u64, code: str, message: str) nee
 }
 
 /// Reads more from the client. `false` once it is gone.
-priv fn Seat.more(mut s: Seat, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Seat.more(mut s: Seat, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     s.watch.listen_client(true)
     let until = std.sys.Clock.now() + timeout_ns
     while true {
@@ -133,7 +128,7 @@ priv fn Seat.more(mut s: Seat, timeout_ns: u64) -> bool needs { std.sys.Net, std
 
 /// Reads away what a refused client still sends, for two seconds at most. Closing a socket with unread bytes
 /// makes the system throw away the answer that is on its way.
-priv fn Seat.linger(mut s: Seat) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Seat.linger(mut s: Seat) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if (try std.sys.Net.shutdown_write(s.client)).is_err() { return }
     let until = std.sys.Clock.now() + LINGER_NS
     while std.sys.Clock.now() < until && s.more(less(until, std.sys.Clock.now())) { s.rx.clear() }
@@ -142,7 +137,7 @@ priv fn Seat.linger(mut s: Seat) needs { std.sys.Net, std.sys.Poll, std.sys.Cloc
 priv enum Heard { Gone, Refused, Whole(Request) }
 
 /// Reads one request, head and body.
-priv fn Seat.hear(mut s: Seat, plan: HttpPlan) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Seat.hear(mut s: Seat, plan: HttpPlan) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let looked: u64 = 0
     let size: u64 = 0
     while size == 0 {
@@ -210,7 +205,8 @@ priv fn answer_head(h: Head, framing: Framing, plain: bool, keep: bool) -> std.b
     out.push_str("HTTP/1.1 ${h.status} ${h.reason}\r\n")
     for i in 0..h.places.len() {
         let name = h.name(i)
-        if is_hop(name) || h.lists("connection", lower(name)) { continue }
+        // The client needs the length to find the end of the body. An upstream cannot declare it a hop header.
+        if is_hop(name) || (!same_word(name, "content-length") && h.lists("connection", lower(name))) { continue }
         out.push_bytes(name)
         out.push_str(": ")
         out.push_bytes(h.value(i))
@@ -243,7 +239,7 @@ priv fn Seat.await_answer(mut s: Seat, timeout_ns: u64) needs { std.sys.Net, std
 
 /// Sends the request and reads the answer up to its head. What follows the head is left in `rx`.
 priv fn Seat.ask(mut s: Seat, desk: Desk, o: Origin, r: Request, mut rx: std.bytes.Bytes, mut x: Exchange) -> Head
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { Fault }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } fails { Fault }
 {
     let head = forward_head(r, o)
     let again = true
@@ -293,7 +289,7 @@ priv fn Seat.ask(mut s: Seat, desk: Desk, o: Origin, r: Request, mut rx: std.byt
 
 /// Passes the answer on, piece by piece. Answers whether the client connection can go on.
 priv fn Seat.relay(mut s: Seat, desk: Desk, r: Request, h: Head, mut rx: std.bytes.Bytes, mut x: Exchange) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
     let framing = response_framing(h, r.head.method) catch { BadHead { why } => {
         x.error = "bad answer: $why"
@@ -419,7 +415,7 @@ priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, trip: Trip, mut x:
 }
 
 /// Answers one request. `false` ends the connection.
-priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
     let r = match s.hear(desk.plan) { .Whole(r) => r, .Gone => return false, .Refused => { s.linger(); return false } }
     let _ = desk.busy.fetch_add(1, std.sync.Ordering.AcqRel)
     defer { let _ = desk.busy.fetch_sub(1, std.sync.Ordering.AcqRel) }
@@ -457,10 +453,12 @@ priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.
 priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, logging: bool, mut x: Exchange) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let key = cassette_key(r.head.method, r.head.target, r.body.view_of())
     x.replayed = true
-    let take: Option<Record> = tape.with { mut c => if c.play(key) is .Some(at) { .Some(c.takes[at].clone()) } else { .None } }
-    let missing = "the cassette has no answer to this request"
-    let found: Result<Vec<u8>, str> = if take is .Some(t) { taken_body(t) } else { .Err(missing.clone()) }
-    if take is .Some(t) && found is .Ok(body) {
+    let take: Result<Record, NoTake> = tape.with { mut c => try { c.takes[c.play(key)?].clone() } }
+    let found: Result<Vec<u8>, NoTake> = match take {
+        .Ok(t) => match taken_body(t) { .Ok(body) => .Ok(body), .Err(why) => .Err(NoTake { code: "replay_miss", why }) },
+        .Err(none) => .Err(NoTake { code: none.code.clone(), why: none.why.clone() }),
+    }
+    if take is .Ok(t) && found is .Ok(body) {
         x.status = t.status
         x.events = t.stream
         x.model = t.model.clone()
@@ -474,12 +472,12 @@ priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, logging: boo
         if logging { x.kept = std.bytes.Bytes.from_vec(body.clone()) }
         return sent && r.keep
     }
-    let why = if found is .Err(w) { w.clone() } else { missing }
+    let (code, why) = if found is .Err(none) { (none.code.clone(), none.why.clone()) } else { ("replay_miss", MISS.clone()) }
     x.status = 404
-    x.error = "replay_miss"
+    x.error = code.clone()
     x.omitted = why.clone()
     x.elapsed_ns = std.sys.Clock.now() - r.t0
-    let _ = s.refuse(ProblemFacts { code: "replay_miss", status: 404 }, "bproxy replay: $why (key $key)", r.keep)
+    let _ = s.refuse(ProblemFacts { code, status: 404 }, "bproxy replay: $why (key $key)", r.keep)
     r.keep
 }
 
@@ -512,7 +510,7 @@ priv fn replay_answer(t: Record, body: [u8], r: Request) -> std.bytes.Bytes {
 }
 
 /// Serves one client until it leaves.
-pub fn serve(desk: Desk, move client: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+pub fn serve(desk: Desk, move client: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
     defer { let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel) }
     if (try std.sys.Net.set_nonblocking(client, true)).is_err() { std.sys.Net.close_quiet(move client); return }
     let opened = try Watch.open(client)

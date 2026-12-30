@@ -15,35 +15,75 @@ priv fn net_fail(what: str, e: std.sys.IoError) -> NetFail { NetFail { why: "$wh
 @derive(Copy)
 pub struct Ready { pub client: bool = false, pub upstream: bool = false }
 
+/// What the poller reports about one socket. `Writes` includes reads for the upstream, because a TLS peer may
+/// have to be heard before it takes more.
+@derive(Copy, Eq)
+priv enum Heed { Nothing, Reads, Writes }
+
+/// The one poller of a client connection. It changes a registration only when the next wait needs another one,
+/// so an answer that keeps waiting for the same slow reader costs one system call for each wait.
 pub struct Watch {
     priv poller: std.sys.Poller,
     priv events: Vec<std.sys.PollEvent>,
     priv client: i32,
-    priv client_on: bool = false,
+    priv client_on: bool = true,
+    priv client_now: Heed = .Nothing,
+    priv upstream: i32 = -1,
+    priv upstream_now: Heed = .Nothing,
 }
 
 pub fn Watch.open(client: std.os.Fd) -> Watch needs { std.sys.Poll } fails { std.sys.IoError } {
-    let w = Watch { poller: std.sys.Poll.open()?, events: Vec.with_capacity<std.sys.PollEvent>(8), client: client.borrow().raw_fd() }
-    w.listen_client(true)
-    w
+    Watch { poller: std.sys.Poll.open()?, events: Vec.with_capacity<std.sys.PollEvent>(8), client: client.borrow().raw_fd() }
 }
 
-/// Whether bytes from the client wake this queue. Off while a client sends ahead during an answer.
-pub fn Watch.listen_client(mut w: Watch, on: bool) needs { std.sys.Poll } {
-    if w.client_on == on { return }
-    let done = try {
-        if on { std.sys.Poll.register(mut w.poller, w.client, std.sys.Token { raw: CLIENT }, std.sys.Interest.of(.Readable))? }
-        else { std.sys.Poll.deregister(mut w.poller, w.client)? }
-    }
-    if done.is_ok() { w.client_on = on }
-}
+/// Whether bytes from the client end the next `wait`. Off while a client sends ahead during an answer.
+pub fn Watch.listen_client(mut w: Watch, on: bool) { w.client_on = on }
 
 pub fn Watch.close(mut w: Watch) needs { std.sys.Poll } { tolerate(try std.sys.Poll.close(mut w.poller)) }
+
+priv fn turn(mut p: std.sys.Poller, fd: i32, token: u64, now: Heed, want: Heed, writes: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if now == want { return }
+    if want == .Nothing { std.sys.Poll.deregister(mut p, fd)?; return }
+    let interest = if want == .Writes { writes } else { std.sys.Interest.of(.Readable) }
+    if now == .Nothing { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: token }, interest)? }
+    else { std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: token }, interest)? }
+}
+
+priv fn Watch.heed(mut w: Watch, client: Heed, upstream: Heed) needs { std.sys.Poll } fails { std.sys.IoError } {
+    turn(mut w.poller, w.client, CLIENT, w.client_now, client, std.sys.Interest.of(.Writable))?
+    w.client_now = client
+    if w.upstream < 0 { return }
+    turn(mut w.poller, w.upstream, UPSTREAM, w.upstream_now, upstream, std.sys.Interest.of(.Readable).with(.Writable))?
+    w.upstream_now = upstream
+}
+
+/// Takes the upstream socket in. Only one at a time.
+fn Watch.attach(mut w: Watch, raw: i32) needs { std.sys.Poll } fails { std.sys.IoError } {
+    w.upstream = raw
+    w.upstream_now = .Nothing
+    let client = w.client_now
+    w.heed(client, .Reads)?
+}
+
+/// Forgets the upstream socket, whether it is still open or not.
+fn Watch.detach(mut w: Watch) needs { std.sys.Poll } {
+    if w.upstream >= 0 && w.upstream_now != .Nothing { tolerate(try std.sys.Poll.deregister(mut w.poller, w.upstream)) }
+    w.upstream = -1
+    w.upstream_now = .Nothing
+}
+
+/// Waits until the client takes more bytes. The upstream stays unheard meanwhile: what it has ready would end
+/// every wait at once. Answers whether the client is ready.
+pub fn Watch.await_client(mut w: Watch, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    w.heed(.Writes, .Nothing)?
+    std.sys.Poll.wait(mut w.poller, mut w.events, .Some(timeout_ns))? > 0
+}
 
 /// Waits until a side is ready. Neither is after a timeout, or when the program is told to stop.
 pub fn Watch.wait(mut w: Watch, timeout_ns: u64) -> Ready needs { std.sys.Poll, std.sys.Clock } {
     let until = std.sys.Clock.now() + timeout_ns
     let r = Ready {}
+    if (try w.heed(if w.client_on { .Reads } else { .Nothing }, .Reads)).is_err() { return r }
     while !std.tasks.scope_cancelled() {
         let left = less(until, std.sys.Clock.now())
         let n = std.sys.Poll.wait(mut w.poller, mut w.events, .Some(left)) catch { std.sys.IoError { .. } => return r }
@@ -64,15 +104,9 @@ pub struct Link { priv plain: Option<std.os.Fd> = .None, priv secure: Option<tls
 
 pub fn Link.is_open(l: Link) -> bool { l.plain.is_some() || l.secure.is_some() }
 
-priv fn Link.raw(l: Link) -> i32 {
-    if l.plain is .Some(fd) { return fd.borrow().raw_fd() }
-    if l.secure is .Some(s) { return s.borrow_fd().raw_fd() }
-    -1
-}
-
-pub fn Link.close(mut l: Link, mut w: Watch) needs { std.sys.Net, std.sys.Poll } {
+pub fn Link.close(mut l: Link, mut w: Watch) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if !l.is_open() { return }
-    tolerate(try std.sys.Poll.deregister(mut w.poller, l.raw()))
+    w.detach()
     let plain = move l.plain
     l.plain = .None
     let secure = move l.secure
@@ -80,7 +114,6 @@ pub fn Link.close(mut l: Link, mut w: Watch) needs { std.sys.Net, std.sys.Poll }
     match move plain { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () }
     match move secure { .Some(s) => tls.io.Stream.close(move s), .None => () }
 }
-
 
 priv fn addresses(o: Origin) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { NetFail } {
     if (try std.sys.SocketAddr.parse_ip(o.host, o.port)) is .Ok(a) { return [a] }
@@ -110,7 +143,7 @@ pub fn Routes.order(routes: Routes, now: u64) -> Vec<std.sys.SocketAddr> {
 
 /// Dials the upstream and, for `https`, shakes hands. `l` has to be closed.
 pub fn Link.open(mut l: Link, mut w: Watch, o: Origin, client: Option<tls.Client>, routes: Mutex<Routes>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { NetFail }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } fails { NetFail }
 {
     let now = std.sys.Clock.now()
     let all = routes.with { mut cache => cache.order(now) }
@@ -150,43 +183,46 @@ pub fn Link.open(mut l: Link, mut w: Watch, o: Origin, client: Option<tls.Client
 }
 
 priv fn Link.adopt(mut l: Link, mut w: Watch, move fd: std.os.Fd, client: Option<tls.Client>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { NetFail }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { NetFail }
 {
     let ready = try {
         std.sys.Net.set_nonblocking(fd, true)?
-        std.sys.Poll.register(mut w.poller, fd.borrow().raw_fd(), std.sys.Token { raw: UPSTREAM }, std.sys.Interest.of(.Readable))?
+        w.attach(fd.borrow().raw_fd())?
     }
     if ready is .Err(e) {
+        w.detach()
         std.sys.Net.close_quiet(move fd)
         fail net_fail("cannot use the upstream socket", e)
     }
     let .Some(c) = client else { l.put_plain(move fd); return }
-    let raw = fd.borrow().raw_fd()
     let seed: [u8; 32] = [0u8; 32]
     // Without real random bytes there is no secure connection, so there is none at all.
     let drawn = try std.sys.Random.bytes(32)
     let good = drawn is .Ok(b) && b.len() == 32
     if drawn is .Ok(b) && good { for i in 0..32 { seed[i] = b[i] } }
     if !good {
-        tolerate(try std.sys.Poll.deregister(mut w.poller, raw))
+        w.detach()
         std.sys.Net.close_quiet(move fd)
         fail NetFail { why: "no random bytes for TLS" }
     }
     let now = std.sys.Clock.now()
-    let hs = tls.io.Handshake.from_client(c, move fd, seed, std.sys.Clock.wall(), now / NS_PER_MS, CONNECT_NS / NS_PER_MS)
-    let shaken = shake(move hs, mut w, raw)
+    let begun = try tls.io.Handshake.from_client(c, move fd, seed, std.sys.Clock.wall(), now / NS_PER_MS, CONNECT_NS / NS_PER_MS)
+    let shaken: Result<tls.io.Stream, str> = match move begun {
+        .Ok(hs) => shake(move hs, mut w),
+        .Err(_) => .Err("the TLS handshake cannot start"),
+    }
     match move shaken {
         .Ok(stream) => { l.put(move stream) },
         .Err(why) => {
-            // The socket is closed already. This only clears the books of the poller.
-            tolerate(try std.sys.Poll.deregister(mut w.poller, raw))
+            // Whoever failed has closed the socket, the constructor included. Only the books of the poller are left.
+            w.detach()
             fail NetFail { why }
         },
     }
 }
 
-priv fn shake(move hs: tls.io.Handshake, mut w: Watch, raw: i32) -> Result<tls.io.Stream, str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn shake(move hs: tls.io.Handshake, mut w: Watch) -> Result<tls.io.Stream, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
     loop {
         if std.tasks.scope_cancelled() {
@@ -197,7 +233,7 @@ priv fn shake(move hs: tls.io.Handshake, mut w: Watch, raw: i32) -> Result<tls.i
             .Ok(.Open { stream }) => return .Ok(move stream),
             .Ok(.Waiting { hs: next }) => {
                 hs = move next
-                w.await_io(raw, hs.wants_write(), 1_000_000_000)
+                w.await_upstream(hs.wants_write(), 1_000_000_000)
             },
             .Err(e) => return .Err(match e {
                 .Timeout => "the TLS handshake took too long",
@@ -209,15 +245,11 @@ priv fn shake(move hs: tls.io.Handshake, mut w: Watch, raw: i32) -> Result<tls.i
 }
 
 /// Waits for the upstream only, up to `timeout_ns`. Used while sending and shaking hands.
-priv fn Watch.await_io(mut w: Watch, raw: i32, write: bool, timeout_ns: u64) needs { std.sys.Poll } {
-    let had = w.client_on
-    w.listen_client(false)
-    let reads = std.sys.Interest.of(.Readable)
-    let token = std.sys.Token { raw: UPSTREAM }
-    if write { tolerate(try std.sys.Poll.modify(mut w.poller, raw, token, reads.with(.Writable))) }
-    tolerate(try std.sys.Poll.wait(mut w.poller, mut w.events, .Some(timeout_ns)))
-    if write { tolerate(try std.sys.Poll.modify(mut w.poller, raw, token, reads)) }
-    w.listen_client(had)
+priv fn Watch.await_upstream(mut w: Watch, write: bool, timeout_ns: u64) needs { std.sys.Poll } {
+    tolerate(try {
+        w.heed(.Nothing, if write { .Writes } else { .Reads })?
+        std.sys.Poll.wait(mut w.poller, mut w.events, .Some(timeout_ns))?
+    })
 }
 
 fn body_batch(secure: bool, remaining: u64) -> u64 {
@@ -226,7 +258,7 @@ fn body_batch(secure: bool, remaining: u64) -> u64 {
 
 /// Sends `head` and `body` as one piece where the socket lets it.
 pub fn Link.send(mut l: Link, mut w: Watch, head: [u8], body: [u8], timeout_ns: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetFail }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NetFail }
 {
     let sent: u64 = 0
     let total = head.len() + body.len()
@@ -247,7 +279,7 @@ pub fn Link.send(mut l: Link, mut w: Watch, head: [u8], body: [u8], timeout_ns: 
         sent += moved
         if moved > 0 { continue }
         if std.sys.Clock.now() >= until { fail NetFail { why: "the upstream does not take the request" } }
-        w.await_io(l.raw(), true, 1_000_000_000)
+        w.await_upstream(true, 1_000_000_000)
     }
 }
 
@@ -258,7 +290,7 @@ priv fn Link.put_plain(mut l: Link, move fd: std.os.Fd) needs { std.sys.Net } {
 }
 
 /// Puts the TLS stream back after an operation that had to own it.
-priv fn Link.put(mut l: Link, move s: tls.io.Stream) needs { std.sys.Net } {
+priv fn Link.put(mut l: Link, move s: tls.io.Stream) needs { std.sys.Net, tls.Tls } {
     let old = move l.secure
     l.secure = .Some(move s)
     match move old { .Some(o) => tls.io.Stream.close(move o), .None => () }
@@ -267,7 +299,7 @@ priv fn Link.put(mut l: Link, move s: tls.io.Stream) needs { std.sys.Net } {
 priv fn Link.wants_write(l: Link) -> bool { if l.secure is .Some(s) { s.wants_write() } else { false } }
 
 /// One attempt to send. `0` means that the socket is full.
-priv fn Link.push(mut l: Link, a: [u8], b: [u8]) -> Result<u64, str> needs { std.sys.Net } {
+priv fn Link.push(mut l: Link, a: [u8], b: [u8]) -> Result<u64, str> needs { std.sys.Net, tls.Tls } {
     if l.plain is .Some(fd) {
         return match try std.sys.Net.send_vectored2(fd, a, b) {
             .Ok(n) => .Ok(n),
@@ -286,7 +318,7 @@ priv fn Link.push(mut l: Link, a: [u8], b: [u8]) -> Result<u64, str> needs { std
     }
 }
 
-priv fn Link.flush(mut l: Link) -> Result<u64, str> needs { std.sys.Net } {
+priv fn Link.flush(mut l: Link) -> Result<u64, str> needs { std.sys.Net, tls.Tls } {
     let taken = move l.secure
     l.secure = .None
     let .Some(s) = move taken else { return .Ok(0) }
@@ -298,7 +330,7 @@ priv fn Link.flush(mut l: Link) -> Result<u64, str> needs { std.sys.Net } {
 /// A blocked TLS read with no application bytes consumed only control traffic.
 fn idle_reusable(got: Got, bytes: u64) -> bool { got is .Blocked && bytes == 0 }
 
-fn Link.absorb_control(mut l: Link) -> bool needs { std.sys.Net } {
+fn Link.absorb_control(mut l: Link) -> bool needs { std.sys.Net, tls.Tls } {
     if l.secure.is_none() { return false }
     let plain = std.bytes.Bytes.new()
     let got = l.recv(mut plain)
@@ -306,7 +338,7 @@ fn Link.absorb_control(mut l: Link) -> bool needs { std.sys.Net } {
 }
 
 /// Reads what is there onto the end of `into`.
-pub fn Link.recv(mut l: Link, mut into: std.bytes.Bytes) -> Got needs { std.sys.Net } {
+pub fn Link.recv(mut l: Link, mut into: std.bytes.Bytes) -> Got needs { std.sys.Net, tls.Tls } {
     if l.plain is .Some(fd) {
         return match try std.sys.Net.recv_upto(fd, mut into, 65_536) {
             .Ok(0) => .Ended,

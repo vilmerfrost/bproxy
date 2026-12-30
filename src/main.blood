@@ -33,7 +33,7 @@ fn telemetry_command(args: Vec<str>) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys, PipeSys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys, PipeSys, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
         let args = std.os.args()
         let span = btelemetry.begin("bproxy", telemetry_command(args))
         let out = std.sync.Atomic.new(0u64)
@@ -46,7 +46,7 @@ pub fn main() -> u8 {
 fn measured_cli(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
     needs {
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals,
-        std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, PipeSys,
+        std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, PipeSys, tls.Tls,
     }
 {
     provide { CountStdout(total) } { run(args) }
