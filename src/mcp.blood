@@ -269,6 +269,13 @@ priv fn start_server(plan: McpPlan, move w: std.os.Fd) -> std.sys.IoChild needs 
 pub fn run_mcp(plan: McpPlan, signals: std.sys.SignalWatcher)
     -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc, PipeSys } fails { Trouble }
 {
+    let refused = false
+    run_mcp_observed(mut refused, plan, signals)?
+}
+
+fn run_mcp_observed(mut refused: bool, plan: McpPlan, signals: std.sys.SignalWatcher)
+    -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc, PipeSys } fails { Trouble }
+{
     let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
     defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
     std.sys.Process.ignore_sigpipe()
@@ -304,6 +311,7 @@ pub fn run_mcp(plan: McpPlan, signals: std.sys.SignalWatcher)
         std.sync.Channel.close(outbox)
         std.tasks.Task.join_ok(move recorder)
     }
+    refused = t.breaker.trips > 0
     let status = t.finish()
     if failed is .Some(e) {
         // A client that no longer reads is the usual end of a session.

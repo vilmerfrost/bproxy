@@ -37,17 +37,19 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let span = btelemetry.begin("bproxy", telemetry_command(args))
         let out = std.sync.Atomic.new(0u64)
-        let code = measured_cli(args, out)
-        btelemetry.finish_with_bytes(span, out.load(.Relaxed), code)
+        let refused = false
+        let code = measured_cli(args, out, mut refused)
+        let outcome: btelemetry.Outcome = if refused { .Refused } else if code == 0 { .Ok } else { .Error }
+        btelemetry.finish_with_bytes_and_outcome(span, out.load(.Relaxed), code, outcome)
         code
     }
 }
 
-fn measured_cli(args: Vec<str>, total: std.sync.Atomic<u64>) -> u8
+fn measured_cli(args: Vec<str>, total: std.sync.Atomic<u64>, mut refused: bool) -> u8
     needs {
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals,
         std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, PipeSys, tls.Tls,
     }
 {
-    provide { CountStdout(total) } { run(args) }
+    provide { CountStdout(total) } { run_observed(mut refused, args) }
 }

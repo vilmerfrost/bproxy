@@ -248,6 +248,11 @@ priv fn chunk_size(line: [u8]) -> Option<u64> {
 pub struct Origin { pub secure: bool, pub host: str, pub port: u16, pub base: str }
 
 pub fn parse_origin(url: str) -> Origin fails { Trouble } {
+    let refused = false
+    parse_origin_observed(mut refused, url)?
+}
+
+fn parse_origin_observed(mut refused: bool, url: str) -> Origin fails { Trouble } {
     let secure = url.starts_with("https://")
     if !secure && !url.starts_with("http://") { fail usage_error("the upstream has to start with http:// or https://") }
     for i in 0..url.len() {
@@ -258,7 +263,7 @@ pub fn parse_origin(url: str) -> Origin fails { Trouble } {
     let authority = rest[0..slash].clone()
     let base = rest[slash..].clone()
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
-    if authority.contains("@") { fail usage_error("the upstream URL must not hold a user or a password") }
+    if authority.contains("@") { refused = true; fail usage_error("the upstream URL must not hold a user or a password") }
     if rest.contains("?") || rest.contains("#") { fail usage_error("the upstream URL must not hold a query or a fragment") }
     let from: u64 = if authority.starts_with("[") { std.bytes.find_byte(authority, 0, authority.len(), ']') } else { 0 }
     let colon = std.bytes.find_byte(authority, from, authority.len(), ':')

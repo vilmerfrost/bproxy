@@ -158,6 +158,8 @@ priv fn clean_headers(headers: Vec<Header>, mut r: Record) {
     }
 }
 
+const SECRET_OMISSION: str = "a secret was spread over several events"
+
 /// Puts a cleaned body into its record, in the form that brings it back byte for byte.
 priv fn keep_body(mut r: Record, body: [u8], events: bool) {
     if !std.bytes.is_valid_utf8(body) {
@@ -167,7 +169,7 @@ priv fn keep_body(mut r: Record, body: [u8], events: bool) {
         return
     }
     let .Some(c) = clean_body(body, events) else {
-        r.body_omitted = "a secret was spread over several events"
+        r.body_omitted = SECRET_OMISSION
         r.redacted = true
         return
     }
@@ -234,6 +236,14 @@ pub fn open_log(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
 pub fn run_recorder(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
+    let _ = record_session(plan, log, inbox)
+}
+
+// Only a withheld body counts as a refusal. Routine redaction still records a body.
+fn record_session(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let refused = false
     let quota = Quota.new(plan.account)
     let pending = false
     let told = false
@@ -251,6 +261,7 @@ pub fn run_recorder(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.
             },
             .Rpc(x) => .Some(rpc_record(move x)),
         }
+        if record is .Some(r) && r.redacted && r.body_omitted == SECRET_OMISSION { refused = true }
         let failed: Option<std.sys.IoError> = try {
             if log is .Some(fd) && record is .Some(r) { std.sys.Fs.write_all(fd, record_line(r).view_of())? }
             // A batch can end with a local refusal, which has no usage of its own.
@@ -265,4 +276,5 @@ pub fn run_recorder(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.
             std.sys.Stdio.eprintln("bproxy: ${io_trouble("the recorder cannot write", e).why}")
         }
     }
+    refused
 }

@@ -8,6 +8,9 @@ priv fn bytes_of(b: std.bytes.Bytes) -> str { text_of(b.view_of()) }
 priv fn cleaned(text: str, events: bool) -> str { if clean_body(text, events) is .Some(c) { bytes_of(c.out) } else { "withheld" } }
 
 test "origins are read and refused" {
+    let refused = false
+    assert (try parse_origin_observed(mut refused, "http://")).is_err() && !refused
+    assert (try parse_origin_observed(mut refused, "http://u:p@x")).is_err() && refused
     let o = parse_origin("https://api.example.com/base/")?
     assert o.secure && o.host == "api.example.com" && o.port == 443 && o.base == "/base" && o.authority() == "api.example.com"
     let v6 = parse_origin("http://[::1]:8080")?
@@ -254,6 +257,23 @@ test "MCP capture and framing are independent of read boundaries" {
             }
         }
         assert bytes_of(raw) == wire && found == ["true {}", "false []"]
+    }
+}
+
+test "a withheld stream marks the session even after a normal exchange" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let log = Option.Some(open_log(tmp.join("events")?)?)
+        defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+        let ch = std.sync.Channel.new<Note>(2)
+        defer std.sync.Channel.release(move ch)
+        let stream = std.bytes.Bytes.new()
+        stream.push_str("data: {\"text\":\"ghp_abc\"}\n\ndata: {\"text\":\"defSECRET\"}\n\n")
+        let _ = ch.send(Note.Web(Exchange { events: true, kept: move stream }))
+        let _ = ch.send(Note.Web(Exchange { status: 200 }))
+        std.sync.Channel.close(ch)
+        assert record_session(RecorderPlan {}, log, ch)
     }
 }
 

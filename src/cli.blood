@@ -2,7 +2,7 @@ namespace bproxy
 
 // The command line: help, options, exit status.
 
-const HELP: str = "bproxy 1.1.0: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
+const HELP: str = "bproxy 1.1.1: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
 
   bproxy http --upstream URL [options]           local reverse proxy for an LLM API
   bproxy mcp [options] -- COMMAND [ARGS...]      wiretap around an MCP stdio server
@@ -72,11 +72,11 @@ Exit codes: 0 success, 1 failure, 2 wrong usage, 78 disabled. MCP returns the se
     0
 }
 
-priv fn listen_address(text: str) -> std.sys.SocketAddr fails { Trouble } {
+priv fn listen_address(text: str, mut refused: bool) -> std.sys.SocketAddr fails { Trouble } {
     let full = if number_in(text).is_some() { "127.0.0.1:$text" } else if text.starts_with("localhost:") { "127.0.0.1${text[9..]}" } else { text.clone() }
     let a = std.sys.SocketAddr.parse(full) catch { _ => fail usage_error("--listen needs an address such as 127.0.0.1:8787") }
     let local = match a { .V4 { ip, .. } => ip.octets()[0] == 127, .V6 { ip, .. } => ip == std.sys.Ipv6Addr.LOCALHOST }
-    if !local { fail usage_error("--listen takes loopback addresses only: this proxy passes API keys on in the clear") }
+    if !local { refused = true; fail usage_error("--listen takes loopback addresses only: this proxy passes API keys on in the clear") }
     a
 }
 
@@ -95,7 +95,7 @@ priv fn needs_replay(a: Args) fails { Trouble } {
     if a.has("--strict-replay") && a.text("--replay").is_empty() { fail usage_error("--strict-replay needs --replay FILE") }
 }
 
-priv fn http_plan(a: Args) -> HttpPlan needs { std.sys.Fs } fails { Trouble } {
+priv fn http_plan(a: Args, mut refused: bool) -> HttpPlan needs { std.sys.Fs } fails { Trouble } {
     a.no_places()?
     let upstream = a.text("--upstream")
     let replay = a.text("--replay")
@@ -107,8 +107,8 @@ priv fn http_plan(a: Args) -> HttpPlan needs { std.sys.Fs } fails { Trouble } {
     let listen = a.text("--listen")
     HttpPlan {
         ready_file: a.text("--ready-file"),
-        listen: listen_address(if listen.is_empty() { "127.0.0.1:8787" } else { listen })?,
-        origin: if upstream.is_empty() { .None } else { .Some(parse_origin(upstream)?) },
+        listen: listen_address(if listen.is_empty() { "127.0.0.1:8787" } else { listen }, mut refused)?,
+        origin: if upstream.is_empty() { .None } else { .Some(parse_origin_observed(mut refused, upstream)?) },
         recorder: RecorderPlan { log: a.text("--log"), quota_out: a.text("--quota-out"), account: clean_text(a.text("--account")), requests: a.has("--log-requests") },
         provider: clean_text(a.text("--provider")), max_loops: a.number("--max-loops", 6, 0, 1000)?,
         window_ns: a.number("--loop-window", 300, 1, 86_400)? * NS_PER_S, loop_status: status,
@@ -140,7 +140,7 @@ priv fn say(text: str) needs { std.sys.Stdio } fails { Trouble } {
     let _ = try { std.sys.Stdio.write_out_or_broken_pipe(text)? } catch { e => fail io_trouble("cannot write", e) }
 }
 
-priv fn http_command(raw: Vec<str>, off: bool) -> u8
+priv fn http_command(raw: Vec<str>, off: bool, mut refused: bool) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, tls.Tls }
     fails { Trouble }
 {
@@ -150,15 +150,15 @@ priv fn http_command(raw: Vec<str>, off: bool) -> u8
     ], ["--log-requests", "--strict-replay"])?
     if a.has("--help") { return show_help("http")? }
     if off { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1"); return 78 }
-    let plan = http_plan(a)?
+    let plan = http_plan(a, mut refused)?
     // Before the first other thread, so that none of them takes the signal.
     let signals = open_signals()?
     defer { tolerate(try std.sys.Signals.close(move signals)) }
-    run_http(plan, a.text("--replay"), signals)?
+    run_http_observed(mut refused, plan, a.text("--replay"), signals)?
     0
 }
 
-priv fn mcp_command(raw: Vec<str>, off: bool) -> u8
+priv fn mcp_command(raw: Vec<str>, off: bool, mut refused: bool) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.os.Libc, PipeSys } fails { Trouble }
 {
     let a = Args.parse(raw, ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], ["--strict-replay"])?
@@ -168,7 +168,7 @@ priv fn mcp_command(raw: Vec<str>, off: bool) -> u8
     if !off && !a.text("--replay").is_empty() { replay_mcp(plan, a.text("--replay"))?; return 0 }
     let signals = open_signals()?
     defer { tolerate(try std.sys.Signals.close(move signals)) }
-    if off { pass_through(plan.command, signals)? } else { run_mcp(plan, signals)? }
+    if off { pass_through(plan.command, signals)? } else { run_mcp_observed(mut refused, plan, signals)? }
 }
 
 priv fn stats_command(raw: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
@@ -219,6 +219,16 @@ pub fn run(raw: Vec<str>) -> u8
         std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, PipeSys, tls.Tls,
     }
 {
+    let refused = false
+    run_observed(mut refused, raw)
+}
+
+fn run_observed(mut refused: bool, raw: Vec<str>) -> u8
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals,
+        std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, PipeSys, tls.Tls,
+    }
+{
     let off = (std.sys.Env.var("BPROXY_OFF") ?? "") == "1"
     let command = if raw.is_empty() { "--help" } else { raw[0].clone() }
     let rest = if raw.is_empty() { [] } else { raw.slice(1, raw.len()) }
@@ -226,8 +236,8 @@ pub fn run(raw: Vec<str>) -> u8
         match command {
             "--version" | "-V" | "version" => { Args.parse(rest, [], [])?.no_places()?; say("bproxy $VERSION\n")?; 0 },
             "--help" | "-h" | "help" => { Args.parse(rest, [], [])?.no_places()?; show_help("")? },
-            "http" => http_command(rest, off)?,
-            "mcp" => mcp_command(rest, off)?,
+            "http" => http_command(rest, off, mut refused)?,
+            "mcp" => mcp_command(rest, off, mut refused)?,
             "stats" => stats_command(rest)?,
             "inspect" => inspect_command(rest)?,
             "doctor" => doctor_command(rest, off)?,

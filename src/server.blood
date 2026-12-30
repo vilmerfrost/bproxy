@@ -132,6 +132,14 @@ pub fn run_http(plan: HttpPlan, replay: str, signals: std.sys.SignalWatcher)
     needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, tls.Tls }
     fails { Trouble }
 {
+    let refused = false
+    run_http_observed(mut refused, plan, replay, signals)?
+}
+
+fn run_http_observed(mut refused: bool, plan: HttpPlan, replay: str, signals: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, tls.Tls }
+    fails { Trouble }
+{
     check_quota_path(plan.recorder.quota_out)?
     let tape: Option<Cassette> = if replay.is_empty() { .None } else { .Some(Cassette.load(replay, "http", plan.strict_replay)?) }
     let desk = Desk.new(plan, move tape)?
@@ -154,13 +162,14 @@ pub fn run_http(plan: HttpPlan, replay: str, signals: std.sys.SignalWatcher)
     std.sys.Stdio.eprintln("bproxy http: listening on $listen -> $to")
     let failed: Option<std.sys.IoError> = .None
     scope {
-        let recorder = fork { run_recorder(plan.recorder, log, desk.outbox) }
+        let recorder = fork { record_session(plan.recorder, log, desk.outbox) }
         failed = try { accept_until_signal(desk, listener, signals)?; .None } catch { e => .Some(e) }
         std.sync.Channel.close(desk.outbox)
-        std.tasks.Task.join_ok(move recorder)
+        refused = std.tasks.Task.join_ok(move recorder)
     }
     if failed is .Some(e) { fail io_trouble("the proxy stopped", e) }
     let trips = desk.breaker.with { mut b => b.trips }
+    refused = refused || trips > 0
     std.sys.Stdio.eprintln("bproxy http: stopped, $trips loops broken")
     let verdict = desk.cassette.with { mut c => c.verdict() }
     if verdict is .Some(why) { fail Trouble { why } }
