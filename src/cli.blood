@@ -165,7 +165,7 @@ priv fn mcp_command(raw: Vec<str>, off: bool, mut refused: bool) -> u8
     if a.has("--help") { return show_help("mcp")? }
     if off && a.rest.is_empty() { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1, and there is no command to run"); return 78 }
     let plan = mcp_plan(a)?
-    if !off && !a.text("--replay").is_empty() { replay_mcp(plan, a.text("--replay"))?; return 0 }
+    if !off && !a.text("--replay").is_empty() { replay_mcp_observed(mut refused, plan, a.text("--replay"))?; return 0 }
     let signals = open_signals()?
     defer { tolerate(try std.sys.Signals.close(move signals)) }
     if off { pass_through(plan.command, signals)? } else { run_mcp_observed(mut refused, plan, signals)? }

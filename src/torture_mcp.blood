@@ -159,7 +159,48 @@ pub fn check_mcp_secrets(l: Lab) -> str needs { std.sys.Fs, std.sys.Clock, std.s
     for word in ["SECRET", "sk-ant-", "ghp_", "gho_", "hunter2"] { need(!text.contains(word), "$word is in the log")? }
     need(all[0].redacted && all[1].redacted && (all[1].body ?? "").contains(MARK), "the records do not say that they were redacted")?
     need((std.sys.Fs.lstat(log) catch { e => fail flaw_io("no log", e) }).mode.to_u32() & 511 == 384, "others can read the log")?
-    "keys in arguments, answers and a broken loop: 0 in ${text.len()} bytes on disk, all delivered"
+
+    // A secret split across two JSON "text" chunks in an MCP response must be withheld and emit Outcome.Refused,
+    // while preserving exact JSON-RPC framing and the server's exit status.
+    for framed in [false, true] {
+        let split_log = l.path("split$framed.jsonl")
+        let telem_path = l.path("telemetry$framed.jsonl")
+        let input = script([GREETING, READY, call(1, "split-leak", "{}"), call(2, "count", "{}")], framed)
+        let direct = l.run(["mock-mcp", "--exit", "7"], input.view_of(), [])?
+        let env: Vec<str> = ["BLOODTOOLS_TELEMETRY=1", "BLOODTOOLS_NO_TELEMETRY=0", "BLOODTOOLS_TELEMETRY_FILE=$telem_path"]
+        let through = l.run(["mcp", "--log", split_log.clone(), "--", l.program.clone(), "mock-mcp", "--exit", "7"], input.view_of(), env)?
+        need(through.out == direct.out, "framed=$framed: split-secret MCP bytes changed on the wire")?
+        need(through.out.contains("ghp_mcp") && through.out.contains("splitSECRET"), "framed=$framed: client did not receive split MCP response")?
+        need(through.code() == 7, "framed=$framed: server exit status lost on split-secret MCP response: ${through.code()} ${through.err}")?
+        let split_recs = wait_records(split_log, 4)?
+        let split_disk = read_file(split_log)?
+        for word in ["SECRET", "ghp_mcp", "splitSECRET", "ghp_"] {
+            need(!split_disk.contains(word), "framed=$framed: $word reached the split MCP log")?
+        }
+        let saw_split = false
+        let saw_count = false
+        for r in split_recs {
+            if r.tool == "split-leak" {
+                need(r.redacted && r.body.is_none() && r.body_omitted == SECRET_OMISSION, "framed=$framed: split-secret MCP response was not withheld")?
+                saw_split = true
+            }
+            if r.tool == "count" && (r.body ?? "").contains("call ") { saw_count = true }
+        }
+        need(saw_split && saw_count, "framed=$framed: missing split-leak or follow-up count record")?
+        let telem = read_file(telem_path)?
+        need(telem.contains("\"cmd\":\"mcp\"") && telem.contains("\"outcome\":\"refused\"") && telem.contains("\"exit\":7"), "framed=$framed: telemetry missed refused outcome: $telem")?
+    }
+
+    // Routine single-chunk redaction still records a body and keeps outcome "ok".
+    let clean_log = l.path("routine.jsonl")
+    let clean_telem = l.path("telemetry_routine.jsonl")
+    let clean_in = script([call(1, "leak", "{}")], false)
+    let clean_env: Vec<str> = ["BLOODTOOLS_TELEMETRY=1", "BLOODTOOLS_NO_TELEMETRY=0", "BLOODTOOLS_TELEMETRY_FILE=$clean_telem"]
+    let clean_run = l.run(["mcp", "--log", clean_log.clone(), "--", l.program.clone(), "mock-mcp"], clean_in.view_of(), clean_env)?
+    need(clean_run.code() == 0 && clean_run.out.contains("ghp_mcpanswerSECRET"), "routine MCP secret run failed")?
+    let routine_telem = read_file(clean_telem)?
+    need(routine_telem.contains("\"cmd\":\"mcp\"") && routine_telem.contains("\"outcome\":\"ok\"") && !routine_telem.contains("\"outcome\":\"refused\""), "routine redaction reported refused: $routine_telem")?
+    "keys in arguments, answers, broken loop and split MCP text chunks: 0 in ${text.len()} bytes on disk, split chunks withheld with Outcome.Refused"
 }
 
 pub fn check_mcp_leaks(l: Lab) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {

@@ -210,6 +210,7 @@ pub fn rpc_record(move x: RpcNote) -> Record {
     }
     if !x.request.is_empty() { r.request = clean_request(x.request, mut r) }
     if !x.response.is_empty() { keep_body(mut r, x.response, false) }
+    if r.body_omitted == SECRET_OMISSION && !r.error.is_empty() { r.error = MARK }
     r
 }
 
@@ -233,12 +234,6 @@ pub fn open_log(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
 }
 
 /// Writes notes until the channel is closed and empty. A disk that fails is reported once; the proxy goes on.
-pub fn run_recorder(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
-{
-    let _ = record_session(plan, log, inbox)
-}
-
 // Only a withheld body counts as a refusal. Routine redaction still records a body.
 fn record_session(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }

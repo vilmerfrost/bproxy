@@ -53,6 +53,7 @@ priv fn Mock.call(mut m: Mock, r: Rpc, json: [u8]) -> bool needs { std.sys.Proce
             m.result(r.id, said("done", false))?
         },
         "leak" => m.result(r.id, said("the key is ghp_mcpanswerSECRETaaaaaaaaaaaaaaaaaaa1", false))?,
+        "split-leak" => m.result(r.id, "{\"content\":[{\"type\":\"text\",\"text\":\"the key is ghp_mcp\"},{\"type\":\"text\",\"text\":\"splitSECRETbbbbbbbb1\"}],\"isError\":false}")?,
         "slow" => { std.time.sleep(std.time.millis(80)); m.result(r.id, said("slept", false))? },
         "ask" => m.send("{\"jsonrpc\":\"2.0\",\"id\":\"from-server\",\"method\":\"roots/list\"}")?,
         "orphan" => { let pid = orphan()?; m.result(r.id, said("$pid", false))? },

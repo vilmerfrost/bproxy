@@ -293,7 +293,7 @@ fn run_mcp_observed(mut refused: bool, plan: McpPlan, signals: std.sys.SignalWat
     defer std.sync.Channel.release(move outbox)
     let failed: Option<std.sys.IoError> = .None
     scope {
-        let recorder = fork { run_recorder(plan.recorder, log, outbox) }
+        let recorder = fork { record_session(plan.recorder, log, outbox) }
         failed = try {
             std.sys.Poll.register_fd(mut t.poller, read.borrow(), std.sys.Token { raw: SERVER }, std.sys.Interest.of(.Readable))?
             if std.sys.Signals.poll_fd(signals) is .Some(fd) {
@@ -309,9 +309,10 @@ fn run_mcp_observed(mut refused: bool, plan: McpPlan, signals: std.sys.SignalWat
             })
         }
         std.sync.Channel.close(outbox)
-        std.tasks.Task.join_ok(move recorder)
+        let withheld = std.tasks.Task.join_ok(move recorder)
+        refused = refused || withheld
     }
-    refused = t.breaker.trips > 0
+    refused = refused || t.breaker.trips > 0
     let status = t.finish()
     if failed is .Some(e) {
         // A client that no longer reads is the usual end of a session.
@@ -332,6 +333,11 @@ priv fn Tap.finish(move t: Tap) -> u8 needs { std.sys.Process, std.sys.Poll } {
 
 /// Answers from a cassette. No server is started.
 pub fn replay_mcp(plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
+    let refused = false
+    replay_mcp_observed(mut refused, plan, path)?
+}
+
+fn replay_mcp_observed(mut refused: bool, plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
     let tape = Cassette.load(path, "mcp", plan.strict_replay)?
     let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
     defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
@@ -339,10 +345,11 @@ pub fn replay_mcp(plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Clock, s
     defer std.sync.Channel.release(move outbox)
     let failed: Option<std.sys.IoError> = .None
     scope {
-        let recorder = fork { run_recorder(plan.recorder, log, outbox) }
+        let recorder = fork { record_session(plan.recorder, log, outbox) }
         failed = try { replay_all(plan, mut tape, outbox)?; .None } catch { e => .Some(e) }
         std.sync.Channel.close(outbox)
-        std.tasks.Task.join_ok(move recorder)
+        let withheld = std.tasks.Task.join_ok(move recorder)
+        refused = refused || withheld
     }
     if failed is .Some(e) && !(e.kind is .BrokenPipe) { fail io_trouble("the replay broke off", e) }
     if tape.verdict() is .Some(why) { fail Trouble { why } }

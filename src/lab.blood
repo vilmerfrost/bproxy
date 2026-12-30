@@ -17,11 +17,19 @@ pub struct Ran { pub status: std.sys.Exit, pub out: str, pub err: str }
 
 pub fn Ran.code(r: Ran) -> u64 { match r.status { .Code { code } => code.to_u64(), .Signal { number } => 1000 + number.to_u64(), .Unknown => 9999 } }
 
+priv fn env_overrides(env: Vec<str>, key: str) -> bool {
+    for e in env {
+        let eq = std.bytes.find_byte(e, 0, e.len(), '=')
+        if eq == key.len() && e[0..eq] == key { return true }
+    }
+    false
+}
+
 pub fn Lab.command(l: Lab, args: Vec<str>, env: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command(l.program)
     for a in args { cmd.args.push(a.clone()) }
     let all: Vec<str> = []
-    for (key, value) in std.sys.Env.vars() { if key != "BPROXY_OFF" { all.push("$key=$value") } }
+    for (key, value) in std.sys.Env.vars() { if key != "BPROXY_OFF" && !env_overrides(env, key) { all.push("$key=$value") } }
     for e in env { all.push(e.clone()) }
     cmd.env = .Some(move all)
     cmd

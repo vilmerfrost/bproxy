@@ -277,6 +277,43 @@ test "a withheld stream marks the session even after a normal exchange" {
     }
 }
 
+test "a secret split across MCP JSON text chunks is withheld and marks the session refused" {
+    provide { std.sys.Host } {
+        let split = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ghp_mcp\"},{\"type\":\"text\",\"text\":\"splitSECRET12345\"}],\"isError\":false}}"
+        assert cleaned(split, false) == "withheld"
+        let err_split = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ghp_mcp\"},{\"type\":\"text\",\"text\":\"splitSECRET12345\"}],\"isError\":true}}"
+        let er = rpc_record(RpcNote { from: "exchange", method: "tools/call", tool: "split-leak", response: std.bytes.of_str(err_split), error: "ghp_mcp" })
+        assert er.redacted && er.body.is_none() && er.body_omitted == SECRET_OMISSION && er.error == MARK
+        assert !bytes_of(record_line(er)).contains("ghp_mcp") && !bytes_of(record_line(er)).contains("SECRET")
+
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-mcp-split")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let log_path = tmp.join("mcp.jsonl")?
+        let log = Option.Some(open_log(log_path)?)
+        defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+        let ch = std.sync.Channel.new<Note>(2)
+        defer std.sync.Channel.release(move ch)
+        let _ = ch.send(Note.Rpc(RpcNote { from: "exchange", method: "tools/call", tool: "split-leak", response: std.bytes.of_str(split) }))
+        let _ = ch.send(Note.Rpc(RpcNote { from: "exchange", method: "tools/call", tool: "count", response: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}") }))
+        std.sync.Channel.close(ch)
+        assert record_session(RecorderPlan { log: log_path.clone() }, log, ch)
+        let disk = std.sys.Fs.read_text(log_path)?
+        assert !disk.contains("ghp_mcp") && !disk.contains("splitSECRET") && !disk.contains("SECRET")
+        assert disk.contains(SECRET_OMISSION)
+
+        // Routine single-chunk redaction still writes a body and does not mark the session refused.
+        let clean_path = tmp.join("clean.jsonl")?
+        let clean_log = Option.Some(open_log(clean_path)?)
+        defer { match move clean_log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+        let ch2 = std.sync.Channel.new<Note>(1)
+        defer std.sync.Channel.release(move ch2)
+        let single = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ghp_singleSECRET123456\"}]}}"
+        let _ = ch2.send(Note.Rpc(RpcNote { from: "exchange", method: "tools/call", tool: "leak", response: std.bytes.of_str(single) }))
+        std.sync.Channel.close(ch2)
+        assert !record_session(RecorderPlan { log: clean_path.clone() }, clean_log, ch2)
+    }
+}
+
 test "recorder flushes a quota-only batch ending in a blocked request" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bproxy")?
@@ -289,7 +326,7 @@ test "recorder flushes a quota-only batch ending in a blocked request" {
         std.sync.Channel.close(ch)
         let log: Option<std.os.Fd> = .None
         defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
-        run_recorder(RecorderPlan { quota_out: path.clone() }, log, ch)
+        assert !record_session(RecorderPlan { quota_out: path.clone() }, log, ch)
         let s = std.json.decode_bytes<Snapshot>(std.sys.Fs.read_text(path)?)?
         assert s.schema == 1 && s.provider == "claude" && s.recent_429 == 1 && s.headroom_pct == Option.Some(0.0)
     }

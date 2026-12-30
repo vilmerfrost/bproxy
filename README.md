@@ -122,7 +122,7 @@ the last one again. A miss is an error (`404`, or `-32051`), never a call to the
 
 A replay sends what the log holds. If something was redacted, the replay has `[REDACTED]` in its place, and the record says
 `"redacted":true`. A recorded stream comes back at once, not at its old pace. An answer that was cut off, was larger than
-`--max-capture`, or held a secret spread over several events has no body to replay; `body_omitted` says why.
+`--max-capture`, or held a secret spread over several events or MCP JSON text pieces has no body to replay; `body_omitted` says why.
 
 ### Strict replay
 
@@ -151,7 +151,7 @@ Everything passes through [`bsafe`](https://github.com/vilmerfrost/bsafe) and a 
 - **Bodies, paths and errors** lose values under secret names (`password`, `api_key`, ...) and tokens of a known shape: `sk-`,
   `ghp_`, `gho_`, `github_pat_`, `glpat-`, `xox?-`, `AKIA`, `AIza`, `Bearer ...` and more. JSON stays JSON.
 - JSON field names are decoded before matching. A secret field loses its entire value, including any nested object or array.
-- **A token spread over several stream events** causes the recorder to omit the body. Detection follows field changes such as
+- **A token spread over several stream events or MCP JSON text pieces** causes the recorder to omit the body. Detection follows field changes such as
   `thinking` to `text`, and new blocks that open with an empty text.
 
 **This has limits.** A password in a sentence, or a key of a shape nobody knows, looks like any other word and is logged. Logs hold
@@ -263,7 +263,7 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 `btelemetry` 0.3.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status.
-The outcome is `refused` when the loop breaker trips, the proxy blocks an unsafe address or the recorder withholds a stream containing a split secret. It records no arguments or
+The outcome is `refused` when the loop breaker trips, the proxy blocks an unsafe address or the recorder withholds a stream or MCP response containing a split secret. It records no arguments or
 output content and sends nothing over the network.
 Output written directly by a child to inherited descriptors is outside the count.
 
