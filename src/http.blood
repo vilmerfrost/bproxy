@@ -57,9 +57,9 @@ priv struct Request { head: Head, body: std.bytes.Bytes, ask: Ask, whole_print: 
 
 priv fn reason_of(status: u64) -> str {
     match status {
-        400 => "Bad Request", 404 => "Not Found", 413 => "Content Too Large", 429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable",
-        504 => "Gateway Timeout", 508 => "Loop Detected", _ => "Error",
+        400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 413 => "Content Too Large", 414 => "URI Too Long",
+        429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 501 => "Not Implemented", 502 => "Bad Gateway",
+        503 => "Service Unavailable", 504 => "Gateway Timeout", 508 => "Loop Detected", _ => "Error",
     }
 }
 
@@ -92,9 +92,13 @@ priv fn Seat.say(mut s: Seat, d: [u8]) -> bool needs { std.sys.Net, std.sys.Poll
     true
 }
 
+fn problem_json(facts: ProblemFacts, message: str) -> str {
+    std.json.encode(Problem { error: ProblemText { kind: facts.code.clone(), code: facts.code.clone(), message: message.clone() }, bproxy: facts.clone() })
+}
+
 /// An answer of our own, in the shape that the Anthropic and OpenAI clients read their errors in.
 priv fn Seat.refuse(mut s: Seat, facts: ProblemFacts, message: str, keep: bool) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } {
-    let body = std.json.encode(Problem { error: ProblemText { kind: facts.code.clone(), code: facts.code.clone(), message: message.clone() }, bproxy: facts.clone() })
+    let body = problem_json(facts, message)
     let out = std.bytes.Bytes.with_capacity(body.len() + 256)
     out.push_str("HTTP/1.1 ${facts.status} ${reason_of(facts.status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
     // The SDKs repeat 429 and 5xx on their own unless they are told not to.
@@ -106,8 +110,27 @@ priv fn Seat.refuse(mut s: Seat, facts: ProblemFacts, message: str, keep: bool) 
     std.bytes.Bytes.from_vec(std.bytes.of_str(body))
 }
 
-priv fn Seat.refuse_plain(mut s: Seat, status: u64, code: str, message: str) needs { std.sys.Net, std.sys.Poll } {
-    let _ = s.refuse(ProblemFacts { code: code.clone(), status }, message, false)
+priv struct Refusal {
+    status: u64,
+    code: str,
+    message: str,
+    method: str = "",
+    target: str = "",
+    req_bytes: u64 = 0,
+    elapsed_ns: u64 = 0,
+}
+
+priv fn Seat.refuse_heard(mut s: Seat, plan: HttpPlan, r: Refusal) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let kept = s.refuse(ProblemFacts { code: r.code.clone(), status: r.status }, r.message, false)
+    let host = if plan.origin is .Some(o) { o.host.clone() } else { "" }
+    let provider = if plan.provider.is_empty() { provider_of(host, r.target) } else { plan.provider.clone() }
+    let res_bytes = kept.len()
+    .Refused(Exchange {
+        at_ns: std.time.wall_ns(), method: r.method.clone(), target: r.target.clone(), provider, status: r.status,
+        elapsed_ns: r.elapsed_ns, req_bytes: r.req_bytes, res_bytes,
+        kept: if !plan.recorder.log.is_empty() { move kept } else { std.bytes.Bytes.new() },
+        error: r.code.clone(), local: true, skip_key: true,
+    })
 }
 
 /// Reads more from the client. `false` once it is gone.
@@ -134,43 +157,59 @@ priv fn Seat.linger(mut s: Seat) needs { std.sys.Net, std.sys.Poll, std.sys.Cloc
     while std.sys.Clock.now() < until && s.more(less(until, std.sys.Clock.now())) { s.rx.clear() }
 }
 
-priv enum Heard { Gone, Refused, Whole(Request) }
+priv enum Heard { Gone, Refused(Exchange), Whole(Request) }
 
 /// Reads one request, head and body.
 priv fn Seat.hear(mut s: Seat, plan: HttpPlan) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let looked: u64 = 0
     let size: u64 = 0
+    let started: u64 = 0
     while size == 0 {
+        if started == 0 && !s.rx.is_empty() { started = std.sys.Clock.now() }
         if head_end(s.rx.view_of(), looked) is .Some(end) { size = end; break }
         looked = s.rx.len()
-        if looked > MAX_HEAD { s.refuse_plain(431, "head_too_large", "the request head is larger than 64 KiB"); return .Refused }
+        if looked > MAX_HEAD {
+            let (method, target) = peek_request_line(s.rx.view_of())
+            return s.refuse_heard(plan, Refusal { status: 431, code: "head_too_large", message: "the request head is larger than 64 KiB", method, target, elapsed_ns: less(std.sys.Clock.now(), started) })
+        }
         if !s.more(IDLE_NS) { return .Gone }
     }
-    if size > MAX_HEAD { s.refuse_plain(431, "head_too_large", "the request head is larger than 64 KiB"); return .Refused }
+    if started == 0 { started = std.sys.Clock.now() }
+    if size > MAX_HEAD {
+        let (method, target) = peek_request_line(s.rx.view_range(0, size))
+        return s.refuse_heard(plan, Refusal { status: 431, code: "head_too_large", message: "the request head is larger than 64 KiB", method, target, elapsed_ns: less(std.sys.Clock.now(), started) })
+    }
     let framing: Framing = .Empty
     let head = try {
         let h = parse_request(s.rx.view_range(0, size))?
         framing = request_framing(h)?
         h
     } catch { BadHead { why } => {
-        s.refuse_plain(400, "bad_request", "bproxy cannot read this request: $why")
-        return .Refused
+        let (method, target) = peek_request_line(s.rx.view_range(0, size))
+        return s.refuse_heard(plan, Refusal { status: 400, code: "bad_request", message: "bproxy cannot read this request: $why", method, target, elapsed_ns: less(std.sys.Clock.now(), started) })
     } }
     s.rx.consume(size)
     if head.lists("connection", "upgrade") || head.method == "CONNECT" {
-        s.refuse_plain(501, "upgrade_unsupported", "bproxy speaks HTTP/1.1 only, without WebSockets or tunnels")
-        return .Refused
+        return s.refuse_heard(plan, Refusal { status: 501, code: "upgrade_unsupported", message: "bproxy speaks HTTP/1.1 only, without WebSockets or tunnels", method: head.method, target: head.target, elapsed_ns: less(std.sys.Clock.now(), started) })
     }
     let too_large = "the request body is larger than ${plan.max_body} bytes (--max-body)"
-    if framing is .Length { n } && n > plan.max_body { s.refuse_plain(413, "body_too_large", too_large); return .Refused }
+    if framing is .Length { n } && n > plan.max_body {
+        return s.refuse_heard(plan, Refusal { status: 413, code: "body_too_large", message: too_large, method: head.method, target: head.target, req_bytes: n, elapsed_ns: less(std.sys.Clock.now(), started) })
+    }
     if framing != .Empty && head.lists("expect", "100-continue") && s.rx.is_empty() && !s.say("HTTP/1.1 100 Continue\r\n\r\n") { return .Gone }
     let track = Body.new(framing)
     let body = std.bytes.Bytes.new()
     while !track.done {
         let used = track.feed(s.rx.view_of(), mut body)
         s.rx.consume(used)
-        if track.broken { s.refuse_plain(400, "bad_request", "the chunks of the request body are damaged"); return .Refused }
-        if body.len() > plan.max_body { s.refuse_plain(413, "body_too_large", too_large); return .Refused }
+        if track.broken {
+            return s.refuse_heard(plan, Refusal { status: 400, code: "bad_request", message: "the chunks of the request body are damaged", method: head.method, target: head.target, req_bytes: body.len(), elapsed_ns: less(std.sys.Clock.now(), started) })
+        }
+        let pending = track.pending()
+        if body.len() > plan.max_body || pending > less(plan.max_body, body.len()) {
+            let total = if pending > std.u64.MAX - body.len() { std.u64.MAX } else { body.len() + pending }
+            return s.refuse_heard(plan, Refusal { status: 413, code: "body_too_large", message: too_large, method: head.method, target: head.target, req_bytes: total, elapsed_ns: less(std.sys.Clock.now(), started) })
+        }
         if !track.done && !s.more(IDLE_NS) { return .Gone }
     }
     let t0 = std.sys.Clock.now()
@@ -292,10 +331,15 @@ priv fn Seat.relay(mut s: Seat, desk: Desk, r: Request, h: Head, mut rx: std.byt
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
     let framing = response_framing(h, r.head.method) catch { BadHead { why } => {
-        x.error = "bad answer: $why"
+        x.error = "bad_answer"
         x.status = 502
+        x.elapsed_ns = std.sys.Clock.now() - r.t0
+        x.omitted = "no answer came"
+        x.local = true
         s.link.close(mut s.watch)
-        s.refuse_plain(502, "bad_answer", "the upstream sent a head that cannot be trusted: $why")
+        desk.settle(r, x, false)
+        let body = s.refuse(ProblemFacts { code: "bad_answer", status: 502 }, "the upstream sent a head that cannot be trusted: $why", false)
+        x.res_bytes = body.len()
         return false
     } }
     x.status = h.status
@@ -397,6 +441,12 @@ priv fn Desk.report(desk: Desk, move x: Exchange) {
     let _ = desk.outbox.send(Note.Web(move x))
 }
 
+/// Non-blocking report for the accept loop (`503` connection limit), so disk stalls never block accepts.
+fn Desk.report_nowait(desk: Desk, move x: Exchange) {
+    if desk.plan.recorder.is_idle() { return }
+    let _ = desk.outbox.try_send(Note.Web(move x))
+}
+
 priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, trip: Trip, mut x: Exchange) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let window = desk.plan.window_ns / NS_PER_S
     let repeats = trip.repeats
@@ -408,6 +458,7 @@ priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, trip: Trip, mut x:
     x.status = desk.plan.loop_status
     x.error = "loop_detected"
     x.tripped = true
+    x.local = true
     let facts = ProblemFacts { code: "loop_detected", status: x.status, reason: trip.reason.clone(), tool, repeats, window_s: window, retry_after_s: window }
     x.kept = s.refuse(facts, "bproxy circuit breaker: $what $repeats times within $window s. Nothing was sent to the provider. $advice", r.keep)
     x.res_bytes = x.kept.len()
@@ -416,13 +467,18 @@ priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, trip: Trip, mut x:
 
 /// Answers one request. `false` ends the connection.
 priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
-    let r = match s.hear(desk.plan) { .Whole(r) => r, .Gone => return false, .Refused => { s.linger(); return false } }
+    let r = match s.hear(desk.plan) {
+        .Whole(r) => r,
+        .Gone => return false,
+        .Refused(x) => { desk.report(move x); s.linger(); return false },
+    }
     let _ = desk.busy.fetch_add(1, std.sync.Ordering.AcqRel)
     defer { let _ = desk.busy.fetch_sub(1, std.sync.Ordering.AcqRel) }
     let host = if desk.plan.origin is .Some(o) { o.host.clone() } else { "" }
     let x = Exchange {
         at_ns: r.at_ns, method: r.head.method.clone(), target: r.head.target.clone(), model: r.ask.model.clone(), tool: r.ask.tool.clone(),
         provider: if desk.plan.provider.is_empty() { provider_of(host, r.head.target) } else { desk.plan.provider.clone() },
+        req_bytes: r.body.len(),
     }
     let keep = r.keep
     if desk.trip(mut r) is .Some(trip) {
@@ -437,9 +493,17 @@ priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.
                 x.error = f.code.clone()
                 x.elapsed_ns = std.sys.Clock.now() - r.t0
                 x.omitted = "no answer came"
+                x.local = true
                 s.link.close(mut s.watch)
-                desk.settle(r, x, false)
-                if !f.client_gone { let _ = s.refuse(ProblemFacts { code: f.code, status: f.status }, f.why, keep) } else { keep = false }
+                if !f.client_gone {
+                    x.status = f.status
+                    desk.settle(r, x, false)
+                    let body = s.refuse(ProblemFacts { code: f.code, status: f.status }, f.why, keep)
+                    x.res_bytes = body.len()
+                } else {
+                    desk.settle(r, x, false)
+                    keep = false
+                }
             },
         }
     }
@@ -476,8 +540,10 @@ priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, logging: boo
     x.status = 404
     x.error = code.clone()
     x.omitted = why.clone()
+    x.local = true
     x.elapsed_ns = std.sys.Clock.now() - r.t0
-    let _ = s.refuse(ProblemFacts { code, status: 404 }, "bproxy replay: $why (key $key)", r.keep)
+    let body = s.refuse(ProblemFacts { code, status: 404 }, "bproxy replay: $why (key $key)", r.keep)
+    x.res_bytes = body.len()
     r.keep
 }
 

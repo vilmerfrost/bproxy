@@ -63,6 +63,7 @@ pub struct Exchange {
     pub events: bool = false,
     pub ttft_ns: u64 = 0,
     pub elapsed_ns: u64 = 0,
+    pub req_bytes: u64 = 0,
     pub request: Vec<u8> = [],
     pub kept: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Why the body in `kept` is not the whole one.
@@ -75,6 +76,10 @@ pub struct Exchange {
     pub error: str = "",
     pub tripped: bool = false,
     pub replayed: bool = false,
+    /// Generated locally by bproxy (never reached or received an answer from the upstream).
+    pub local: bool = false,
+    /// Pre-upstream rejection: do not hash a cassette key (avoids matching incomplete/oversized requests).
+    pub skip_key: bool = false,
 }
 
 /// An MCP request with its answer, or a single message.
@@ -190,11 +195,12 @@ pub fn web_record(move x: Exchange, requests: bool) -> Record {
         provider: x.provider.clone(), model: clean_text(x.model), tool: clean_text(x.tool), status: x.status,
         ok: x.status >= 200 && x.status < 400 && x.error.is_empty(), error: clean_text(x.error), stream: x.events,
         ttft_ms: if x.ttft_ns > 0 { .Some(ms_of(x.ttft_ns)) } else { .None }, elapsed_ms: ms_of(x.elapsed_ns), overhead_us: x.overhead_ns / 1000,
-        req_bytes: x.request.len(), res_bytes: x.res_bytes, input_tokens: x.tokens.input, output_tokens: x.tokens.output,
+        req_bytes: if x.req_bytes > 0 { x.req_bytes } else { x.request.len() }, res_bytes: x.res_bytes, input_tokens: x.tokens.input, output_tokens: x.tokens.output,
         cached_tokens: x.tokens.cached, cache_write_tokens: x.tokens.cache_write, total_tokens: x.tokens.total(),
-        loop_tripped: x.tripped, replayed: x.replayed, key: cassette_key(x.method, x.target, x.request),
+        loop_tripped: x.tripped, replayed: x.replayed, key: if x.skip_key { "" } else { cassette_key(x.method, x.target, x.request) },
         ratelimit: limit_headers(x.headers),
     }
+    if r.method != x.method || r.target != x.target || r.model != x.model || r.tool != x.tool || r.error != x.error { r.redacted = true }
     clean_headers(x.headers, mut r)
     if requests && !x.request.is_empty() { r.request = clean_request(x.request, mut r) }
     if !x.omitted.is_empty() { r.body_omitted = x.omitted.clone() } else { keep_body(mut r, x.kept.view_of(), x.events) }
@@ -208,6 +214,7 @@ pub fn rpc_record(move x: RpcNote) -> Record {
         req_bytes: x.req_bytes, res_bytes: x.res_bytes, loop_tripped: x.tripped, replayed: x.replayed, from: x.from.clone(),
         key: if x.from == "exchange" { rpc_key(x.request) } else { "" }, body_omitted: x.omitted.clone(),
     }
+    if r.method != x.method || r.target != x.tool || r.error != x.error { r.redacted = true }
     if !x.request.is_empty() { r.request = clean_request(x.request, mut r) }
     if !x.response.is_empty() { keep_body(mut r, x.response, false) }
     if r.body_omitted == SECRET_OMISSION && !r.error.is_empty() { r.error = MARK }
@@ -248,7 +255,7 @@ fn record_session(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Ch
         // cassette key, body cleaning or serialized log record.
         let record: Option<Record> = match move note {
             .Web(x) => {
-                if !plan.quota_out.is_empty() && !x.replayed && !x.tripped {
+                if !plan.quota_out.is_empty() && !x.replayed && !x.tripped && !x.local {
                     quota.note(x.provider, x.status, x.headers, x.tokens.total(), std.time.wall_ns())
                     pending = true
                 }
@@ -257,15 +264,23 @@ fn record_session(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Ch
             .Rpc(x) => .Some(rpc_record(move x)),
         }
         if record is .Some(r) && r.redacted && r.body_omitted == SECRET_OMISSION { refused = true }
-        let failed: Option<std.sys.IoError> = try {
-            if log is .Some(fd) && record is .Some(r) { std.sys.Fs.write_all(fd, record_line(r).view_of())? }
-            // A batch can end with a local refusal, which has no usage of its own.
-            if pending && inbox.len() == 0 {
+        let failed: Option<std.sys.IoError> = .None
+        // Commit the quota snapshot before the final log line of a batch so readers waiting on the log see it.
+        if pending && inbox.len() == 0 {
+            let qerr: Option<std.sys.IoError> = try {
                 write_private(plan.quota_out, "${std.json.encode(quota.snapshot(std.time.wall_ns()))}\n")?
                 pending = false
-            }
-            .None
-        } catch { e => .Some(e) }
+                .None
+            } catch { e => .Some(e) }
+            if qerr.is_some() { failed = qerr }
+        }
+        if log is .Some(fd) && record is .Some(r) {
+            let lerr: Option<std.sys.IoError> = try {
+                std.sys.Fs.write_all(fd, record_line(r).view_of())?
+                .None
+            } catch { e => .Some(e) }
+            if lerr.is_some() && failed.is_none() { failed = lerr }
+        }
         if failed is .Some(e) && !told {
             told = true
             std.sys.Stdio.eprintln("bproxy: ${io_trouble("the recorder cannot write", e).why}")

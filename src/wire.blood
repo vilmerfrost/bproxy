@@ -91,6 +91,23 @@ pub fn parse_request(d: [u8]) -> Head fails { BadHead } {
     h
 }
 
+/// Best-effort bounded extraction of `(method, target)` from a rejected or oversized head.
+/// Never slices a target in half, so redaction always sees intact tokens.
+pub fn peek_request_line(d: [u8]) -> (str, str) {
+    let limit = std.num.min(d.len(), 2048)
+    let nl = std.bytes.find_byte(d, 0, limit, '\n')
+    let end = if nl < limit && nl > 0 && d[nl - 1] == '\r' { nl - 1 } else { nl }
+    let a = std.bytes.find_byte(d, 0, end, ' ')
+    if a == 0 || a > 32 || a >= end { return ("", "") }
+    for i in 0..a { if !is_token(d[i]) { return ("", "") } }
+    let method = text_of(d[0..a])
+    if nl == limit && limit < d.len() { return (method, "") }
+    let b = std.bytes.find_byte(d, a + 1, end, ' ')
+    if b == end || b <= a + 1 || d[a + 1] != '/' { return (method, "") }
+    for i in a + 1..b { if d[i] < 33 || d[i] > 126 { return (method, "") } }
+    (method, text_of(d[a + 1..b]))
+}
+
 pub fn parse_response(d: [u8]) -> Head fails { BadHead } {
     let end = std.bytes.find(d, 0, d.len(), "\r\n")
     if end < 12 || !std.bytes.starts_with(d, "HTTP/1.") || (d[7] != '0' && d[7] != '1') || d[8] != ' ' { fail bad("not an HTTP/1.1 status line") }
@@ -171,6 +188,15 @@ pub struct Body {
 pub fn Body.new(framing: Framing) -> Body {
     let left: u64 = match framing { .Length { n } => n, .Empty | .Chunked | .UntilClose => 0 }
     Body { framing, left, line: std.bytes.Bytes.new(), done: framing == .Empty }
+}
+
+/// Bytes declared for the current chunk or length body that have not been emitted yet.
+pub fn Body.pending(b: Body) -> u64 {
+    match b.framing {
+        .Chunked => if b.step == .Data { b.left } else { 0 },
+        .Length { .. } => b.left,
+        .Empty | .UntilClose => 0,
+    }
 }
 
 /// Eats bytes of `d` up to the end of the body and appends the content to `out`. Answers how many bytes

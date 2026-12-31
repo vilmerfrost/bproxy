@@ -217,11 +217,13 @@ pub fn check_damage(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net,
     let all = wait_records(log, 3)?
     need(all[0].output_tokens == 6 && all[0].input_tokens == 0, "nonsense was counted: ${all[0].input_tokens} ${all[0].output_tokens}")?
     need(!all[1].ok && all[1].input_tokens == 5 && !all[1].body_omitted.is_empty(), "the cut stream counts as whole")?
-    need(!all[2].ok && all[2].status == 0 || all[2].error == "upstream_broke_off", "the hang-up is not in the log")?
+    need(!all[2].ok && all[2].status == 502 && all[2].error == "upstream_broke_off", "the hang-up is not in the log")?
     for path in ["/v1/conflict", "/v1/invalid-reason"] {
         let rejected = fetch(p.port, "GET", path, "", "")?
         need(rejected.status == 502 && rejected.text().contains("bad_answer") && !rejected.head.contains("Injected"), "ambiguous upstream head passed through")?
     }
+    let bads = wait_records(log, 5)?
+    need(bads[3].status == 502 && bads[3].error == "bad_answer" && bads[4].status == 502 && bads[4].error == "bad_answer", "bad upstream heads were not logged as 502")?
     {
         // The upstream calls its own length a hop header. Without it the client could not tell where the answer ends.
         let c = Client.connect(p.port)?
@@ -347,7 +349,8 @@ pub fn check_limits(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net,
     same_count("what the upstream saw", u.count(), 0)?
     let big = fetch(p.port, "GET", "/v1/big", "", "")?
     same_count("an answer over the capture limit", big.body.len(), 64 * 1_048_576)?
-    let r = wait_records(log, 1)?[0].clone()
+    let before_503 = wait_records(log, 10)?
+    let r = before_503[9].clone()
     need(r.body is .None && r.res_bytes == 64 * 1_048_576 && r.body_omitted.contains("capture limit"), "the large answer went into the log")?
     let held: Vec<u16> = []
     {
@@ -368,7 +371,12 @@ pub fn check_limits(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net,
     need(held == [503u16], "a fifth connection got ${held[0]}")?
     std.time.sleep(std.time.millis(200))
     same_count("after they left", fetch(p.port, "GET", "/v1/fast", "", "")?.status, 200)?
-    "413, 431, 400, 501 and 503 where they belong, nothing smuggled, a 64 MiB answer passed but not logged"
+    let _ = wait_records(log, 12)?
+    let s = std.json.decode_bytes<Stats>(l.run(["stats", log.clone(), "--json"], "", [])?.out) catch { _ => fail Flaw { why: "stats --json is no JSON" } }
+    same("limit stats", "${s.calls} ${s.errors} ${s.status_4xx} ${s.status_5xx}", "12 10 8 2")?
+    need(s.error_counts.lookup("413") == .Some(2) && s.error_counts.lookup("431") == .Some(1) && s.error_counts.lookup("400") == .Some(5)
+        && s.error_counts.lookup("501") == .Some(1) && s.error_counts.lookup("503") == .Some(1), "local refusal buckets disagree")?
+    "413, 431, 400, 501 and 503 where they belong, all logged and counted, nothing smuggled, 64 MiB answer passed but not logged"
 }
 
 pub fn check_hangup(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
@@ -664,4 +672,143 @@ pub fn check_burst(l: Lab, u: Upstream) -> str needs { std.sys.Net, std.os.Libc,
         std.time.sleep(std.time.millis(300))
     }
     "3 bursts of 64 clients on 64 places: no 503, and every place came back"
+}
+
+priv fn sized_body(size: u64, prefix: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(size)
+    b.push_str(prefix)
+    while b.len() < size { b.push_byte('x') }
+    b
+}
+
+priv fn decode_stats(l: Lab, log: str) -> Stats needs { std.sys.Process, std.sys.Env } fails { Flaw } {
+    std.json.decode_bytes<Stats>(l.run(["stats", log.clone(), "--json"], "", [])?.out) catch { _ => fail Flaw { why: "stats --json is no JSON" } }
+}
+
+priv fn check_repro_413(l: Lab, u: Upstream) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("repro.jsonl")
+    let ok_body = sized_body(1024, "ok:")
+    let over_body = sized_body(1025, "sk-ant-bodySECRET12345678:")
+    {
+        let p = l.serve(["--upstream", u.url(), "--max-body", "1024", "--log", log.clone(), "--log-requests"])?
+        defer Running.kill(move p)
+        same_count("first 1024-byte POST", fetch(p.port, "POST", "/v1/echo", "", ok_body.view_of())?.status, 200)?
+        let r413 = fetch(p.port, "POST", "/v1/echo?api_key=sk-ant-querySECRET12345678", "Authorization: Bearer sk-ant-headSECRET12345678\r\n", over_body.view_of())?
+        same_count("1025-byte POST", r413.status, 413)?
+        need(r413.text().contains("\"body_too_large\""), "413 body missing error code: ${r413.text()}")?
+        same_count("second 1024-byte POST", fetch(p.port, "POST", "/v1/echo", "", ok_body.view_of())?.status, 200)?
+        let all = wait_records(log, 3)?
+        need(all[1].status == 413 && !all[1].ok && all[1].error == "body_too_large" && all[1].req_bytes == 1025 && all[1].request is .None && all[1].redacted && all[1].key.is_empty(), "413 record fields wrong")?
+    }
+    let _ = scan(log)?
+    let s = decode_stats(l, log)?
+    same("repro stats", "${s.calls} ${s.http_calls} ${s.errors} ${s.status_4xx} ${s.status_5xx} ${s.req_bytes} ${s.redacted} ${s.bad_lines}", "3 3 1 1 0 3073 1 0")?
+    need(s.error_counts.lookup("413") == .Some(1), "413 missing from error_counts")?
+    let plain = l.run(["stats", log.clone()], "", [])?.out
+    need(plain.contains("calls 3") && plain.contains("errors 1 (4xx 1, 5xx 0)") && plain.contains("413=1"), "plain stats missing 413 breakdown: $plain")?
+    let errs = std.json.decode_bytes<Vec<Line>>(l.run(["inspect", log.clone(), "--errors-only", "--json"], "", [])?.out) catch { _ => fail Flaw { why: "inspect --errors-only is no JSON" } }
+    need(errs.len() == 1 && errs[0].n == 2 && errs[0].status == 413 && errs[0].error == "body_too_large", "inspect --errors-only missed 413")?
+    // Strict replay ignores pre-upstream 413 records and replays the two 200s cleanly.
+    let rp = l.serve(["--replay", log.clone(), "--strict-replay", "--max-loops", "0"])?
+    let port = rp.port
+    let replay_ok = try {
+        same_count("replay 1", fetch(port, "POST", "/v1/echo", "", ok_body.view_of())?.status, 200)?
+        same_count("replay 2", fetch(port, "POST", "/v1/echo", "", ok_body.view_of())?.status, 200)?
+    }
+    let stopped = Running.stop(move rp)?
+    replay_ok?
+    need(stopped.code() == 0, "strict replay failed after 413 log entry: ${stopped.err}")?
+}
+
+priv fn check_chunked_and_gateway(l: Lab, u: Upstream) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let log = l.path("chunked.jsonl")
+    let half = sized_body(512, "a")
+    let over_half = sized_body(513, "b")
+    {
+        let p = l.serve(["--upstream", u.url(), "--max-body", "1024", "--log", log.clone()])?
+        defer Running.kill(move p)
+        {
+            let c = Client.connect(p.port)?
+            defer Client.close(move c)
+            c.send("POST /v1/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n200\r\n")?
+            c.send(half.view_of())?
+            c.send("\r\n200\r\n")?
+            c.send(half.view_of())?
+            c.send("\r\n0\r\n\r\n")?
+            same_count("1024-byte chunked POST", c.receive("POST")?.status, 200)?
+        }
+        {
+            let c = Client.connect(p.port)?
+            defer Client.close(move c)
+            c.send("POST /v1/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n200\r\n")?
+            c.send(half.view_of())?
+            c.send("\r\n201\r\n")?
+            c.send(over_half.view_of())?
+            c.send("\r\n0\r\n\r\n")?
+            same_count("1025-byte chunked POST", c.receive("POST")?.status, 413)?
+        }
+        {
+            // Declared chunk size > max_body must reject immediately without waiting for payload bytes.
+            let c = Client.connect(p.port)?
+            defer Client.close(move c)
+            c.send("POST /v1/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n401\r\n")?
+            same_count("declared oversized chunk header", c.receive("POST")?.status, 413)?
+        }
+        let _ = wait_records(log, 3)?
+    }
+    let cs = decode_stats(l, log)?
+    same("chunked stats", "${cs.calls} ${cs.errors} ${cs.status_4xx}", "3 2 2")?
+    need(cs.error_counts.lookup("413") == .Some(2), "chunked 413 count wrong")?
+
+    let gw = l.path("gw.jsonl")
+    {
+        let p = l.serve(["--upstream", u.url(), "--max-loops", "2", "--timeout", "1", "--log", gw.clone()])?
+        defer Running.kill(move p)
+        same_count("broken 1", fetch(p.port, "POST", "/v1/broken", "", "{}")?.status, 500)?
+        same_count("broken 2", fetch(p.port, "POST", "/v1/broken", "", "{}")?.status, 500)?
+        same_count("breaker 508", fetch(p.port, "POST", "/v1/broken", "", "{}")?.status, 508)?
+        same_count("timeout 504", fetch(p.port, "GET", "/v1/slow", "", "")?.status, 504)?
+        let _ = wait_records(gw, 4)?
+    }
+    let gs = decode_stats(l, gw)?
+    same("gateway stats", "${gs.calls} ${gs.errors} ${gs.loop_trips} ${gs.status_5xx}", "4 4 1 4")?
+    need(gs.error_counts.lookup("500") == .Some(2) && gs.error_counts.lookup("loop_detected") == .Some(1) && gs.error_counts.lookup("504") == .Some(1), "gateway error_counts wrong")?
+}
+
+pub fn check_local_errors(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw } {
+    check_repro_413(l, u)?
+    check_chunked_and_gateway(l, u)?
+    let conc = l.path("conc.jsonl")
+    {
+        let p = l.serve(["--upstream", u.url(), "--max-body", "1024", "--log", conc.clone(), "--log-requests"])?
+        defer Running.kill(move p)
+        let port = p.port
+        let ok200 = Atomic.new(0u64)
+        let err413 = Atomic.new(0u64)
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..32u64 {
+                tasks.push(fork {
+                    if i % 2 == 0 {
+                        let good = sized_body(1024, "ok:")
+                        if (try fetch(port, "POST", "/v1/echo", "", good.view_of())) is .Ok(r) && r.status == 200 { let _ = ok200.fetch_add(1, std.sync.Ordering.AcqRel) }
+                    } else {
+                        let big = sized_body(1025, "sk-ant-concSECRET12345678:")
+                        if (try fetch(port, "POST", "/v1/echo?key=ghp_concSECRET123456", "Authorization: Bearer sk-ant-concSECRET987654\r\n", big.view_of())) is .Ok(r) && r.status == 413 {
+                            let _ = err413.fetch_add(1, std.sync.Ordering.AcqRel)
+                        }
+                    }
+                })
+            }
+            for t in move tasks { std.tasks.Task.join_ok(move t) }
+        }
+        same_count("concurrent 200s", ok200.load(std.sync.Ordering.Acquire), 16)?
+        same_count("concurrent 413s", err413.load(std.sync.Ordering.Acquire), 16)?
+        let _ = wait_records(conc, 32)?
+    }
+    let _ = scan(conc)?
+    let s = decode_stats(l, conc)?
+    same("concurrent stats", "${s.calls} ${s.http_calls} ${s.errors} ${s.status_4xx} ${s.status_5xx} ${s.redacted}", "32 32 16 16 0 16")?
+    need(s.error_counts.lookup("413") == .Some(16), "concurrent 413 count wrong")?
+    "1024/1025/1024 repro, chunked 413, 508/504 stats, secret redaction and 32 concurrent mixed requests all logged and counted"
 }

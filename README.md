@@ -61,7 +61,8 @@ replaces `Host`, drops the headers that belong to one connection, and passes eve
 Errors of its own look like the provider's: `{"type":"error","error":{"type":"<code>",...},"bproxy":{...}}` with an
 `x-bproxy` header. The codes are `loop_detected`, `replay_miss` (404),
 with `--strict-replay` also `replay_exhausted` and `replay_missing_body` (404), `upstream_unreachable` and `upstream_broke_off` (502),
-`bad_answer` (502 for an invalid upstream response head), `upstream_timeout` (504), `body_too_large` (413), `head_too_large` (431), `bad_request` (400) and `upgrade_unsupported` (501).
+`bad_answer` (502 for an invalid upstream response head), `too_many_connections` (503), `upstream_timeout` (504), `body_too_large` (413), `head_too_large` (431), `bad_request` (400) and `upgrade_unsupported` (501).
+Every locally generated error response is logged to `--log` (redacted, without keeping oversized or unparsed request bodies) and counted in `bproxy stats`, without polluting `--quota-out` or `--replay` cassettes.
 
 ## `bproxy mcp`
 
@@ -104,8 +105,8 @@ bproxy inspect calls.jsonl --record 12 --json
 
 `stats` and summary `inspect` skip bodies and headers. `stats` reports `cache_write_tokens` and shows nonzero writes
 in text. Some providers include cached tokens in input. The provider total remains authoritative. JSON includes
-`error_counts` by HTTP status or error code, with local refusals under `loop_detected`, and `models` with calls and
-total tokens per named model. Calls include replays and local refusals. Token totals exclude both. The first eight error
+`status_4xx`, `status_5xx` and `error_counts` by HTTP status or error code, with local breaker refusals under `loop_detected`, and `models` with calls and
+total tokens per named model. Text output prints `4xx`/`5xx` totals and sorted `errors by code:` when errors occurred. Calls include replays and all local refusals (`400`, `413`, `431`, `501`, `502`, `503`, `504`, `508`). Token totals exclude replays and loop trips. The first eight error
 codes and four model names get individual entries. Further names go into `other`.
 
 `inspect` numbers valid records from 1 before filtering. Combine `--errors-only`, `--loops-only` and an exact
@@ -257,6 +258,7 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 27. A 256 KiB TLS upload and connection reuse after a KeyUpdate
 28. Strict replay over HTTP and MCP: exact runs, a retry too many, unused answers and a missing body
 29. Three bursts of 64 clients on 64 places, without a 503
+30. Local rejections (`413`, chunked `413`, `508`, `504`, concurrent mixed `200`/`413`) logged, redacted and counted in `stats`
 
 ## Local telemetry
 

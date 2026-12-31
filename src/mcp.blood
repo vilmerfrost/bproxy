@@ -403,6 +403,7 @@ priv fn replay_one(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<N
 pub fn pass_through(command: Vec<str>, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Process, std.sys.Signals } fails { Trouble } {
     let cmd = std.sys.command(command[0])
     for arg in command.slice(1, command.len()) { cmd.args.push(arg.clone()) }
+    // bsynth-ok: BPROXY_OFF=1 pass-through inherits process group by design and aborts child on exit
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })? } catch {
         e => fail io_trouble("cannot start the MCP server", e)
     }

@@ -86,7 +86,8 @@ priv fn Cassette.take(mut c: Cassette, r: Record, kind: str) {
     let at = c.takes.len()
     c.takes.push(r.clone())
     // An attempt that got no answer counts as an occurrence too, but only a strict replay counts them.
-    let answers = !r.key.is_empty() && (kind != "http" || r.status != 0 || c.strict)
+    let no_upstream = r.status == 0 || r.body_omitted == "no answer came"
+    let answers = !r.key.is_empty() && (kind != "http" || !no_upstream || c.strict)
     c.uses.push(if answers { .Waiting } else { .Never })
     if !answers { return }
     let list = c.by_key.remove(r.key) ?? Vec.new<u64>()

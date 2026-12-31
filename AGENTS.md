@@ -61,7 +61,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ```sh
 blood check && blood lint && blood test
-blood build --release -o ./bproxy && ./bproxy torture-check --all   # 29/29
+blood build --release -o ./bproxy && ./bproxy torture-check --all   # 30/30
 bsynth scan --repo . --json                                         # 0 hazards
 ```
 

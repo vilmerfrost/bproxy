@@ -26,11 +26,20 @@ pub fn Desk.close(move desk: Desk) {
 }
 
 /// Refuses a connection. The request it brings is read for 20 ms at most, so that the answer survives the close.
-priv fn turn_away(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+priv fn turn_away(desk: Desk, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move fd)
-    let body = "{\"type\":\"error\",\"error\":{\"type\":\"too_many_connections\",\"message\":\"bproxy is at its connection limit (--max-conns)\"}}"
-    let answer = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let t0 = std.sys.Clock.now()
+    let at_ns = std.time.wall_ns()
+    let body = problem_json(ProblemFacts { code: "too_many_connections", status: 503 }, "bproxy is at its connection limit (--max-conns)")
+    let answer = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nx-should-retry: false\r\nx-bproxy: too_many_connections\r\nConnection: close\r\n\r\n$body"
     let said = try { std.sys.Net.send(fd, answer)?; std.sys.Net.shutdown_write(fd)?; std.sys.Net.set_nonblocking(fd, true)? }
+    let host = if desk.plan.origin is .Some(o) { o.host.clone() } else { "" }
+    let provider = if desk.plan.provider.is_empty() { provider_of(host, "") } else { desk.plan.provider.clone() }
+    desk.report_nowait(Exchange {
+        at_ns, provider, status: 503, elapsed_ns: std.sys.Clock.now() - t0, res_bytes: body.len(),
+        kept: if !desk.plan.recorder.log.is_empty() { std.bytes.Bytes.from_vec(std.bytes.of_str(body)) } else { std.bytes.Bytes.new() },
+        error: "too_many_connections", local: true, skip_key: true,
+    })
     if said.is_err() { return }
     let rest = std.bytes.Bytes.new()
     for _ in 0..20 {
@@ -49,7 +58,7 @@ fn Desk.hand_over(desk: Desk, door: std.sync.Channel<std.os.Fd>, move client: st
         .Ok(_) => true,
         .Err(.Full { item }) | .Err(.Closed { item }) => {
             let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel)
-            turn_away(move item)
+            turn_away(desk, move item)
             false
         },
     }
@@ -95,7 +104,7 @@ pub fn accept_until_signal(desk: Desk, listener: std.os.Fd, signals: std.sys.Sig
                 tolerate(try std.sys.Net.set_nonblocking(fd, false))
                 if desk.open.fetch_add(1, std.sync.Ordering.AcqRel) >= desk.plan.max_conns {
                     let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel)
-                    turn_away(move fd)
+                    turn_away(desk, move fd)
                     continue
                 }
                 // A task cannot take a socket along. It finds one at the door; there is one for each.

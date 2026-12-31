@@ -40,6 +40,7 @@ pub fn Lab.run(l: Lab, args: Vec<str>, input: [u8], env: Vec<str>) -> Ran needs 
     let cmd = l.command(args, env)
     cmd.timeout_ns = 60 * NS_PER_S
     try {
+        // bsynth-ok: own_group: true with IoChild.close/abort reaps the full process group in Blood stdlib
         let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
         // A program that ends early closes its input. Its status tells why.
         if (try c.write_all(input)) is .Err(e) && !(e.kind is .BrokenPipe) { std.sys.IoChild.abort(move c); fail e.clone() }
@@ -326,6 +327,7 @@ priv fn play(u: Upstream, fd: std.os.Fd, h: Head, body: str) -> bool needs { std
             false
         },
         "/v1/echo" => json_answer(fd, "200 OK", "", "{\"got\":${std.json.encode(body)}}"),
+        "/v1/slow" => { pause(1500); json_answer(fd, "200 OK", "", "{\"slow\":true}") },
         "/v1/empty" => tell(fd, "HTTP/1.1 204 No Content\r\n\r\n"),
         "/v1/hints" => tell(fd, "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
         "/v1/head" => tell(fd, "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"),

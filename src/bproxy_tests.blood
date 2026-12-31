@@ -496,3 +496,117 @@ test "inspect numbers valid rows before filtering and clips redacted UTF-8 previ
         assert stats_of(path)?.bad_lines == 1
     }
 }
+
+test "peek_request_line bounds rejected heads and Body.pending tracks declared chunk size" {
+    let (m1, t1) = peek_request_line("POST /v1/echo?api_key=sk-ant-SECRET123456 HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert m1 == "POST" && t1 == "/v1/echo?api_key=sk-ant-SECRET123456"
+    let huge = std.bytes.Bytes.new()
+    huge.push_str("GET /")
+    for _ in 0..3000 { huge.push_byte('a') }
+    huge.push_str(" HTTP/1.1\r\n\r\n")
+    let (m2, t2) = peek_request_line(huge.view_of())
+    assert m2 == "GET" && t2.is_empty()
+    let (m3, t3) = peek_request_line("not-http\r\n\r\n")
+    assert m3.is_empty() && t3.is_empty()
+
+    let b = Body.new(.Chunked)
+    let out = std.bytes.Bytes.new()
+    let _ = b.feed("401\r\n", mut out)
+    assert !b.broken && !b.done && out.is_empty() && b.pending() == 1025
+    let _ = b.feed("0123456789", mut out)
+    assert out.len() == 10 && b.pending() == 1015
+}
+
+test "local rejections redact query secrets, skip cassette keys and leave quota untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-local")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let log_path = tmp.join("traffic.jsonl")?
+        let quota_path = tmp.join("quota.json")?
+        let x = Exchange {
+            at_ns: 1_700_000_000_000_000_000, method: "POST", target: "/v1/echo?api_key=sk-ant-SECRET12345678",
+            provider: "unknown", status: 413, req_bytes: 1025, res_bytes: 80, error: "body_too_large",
+            kept: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"type\":\"error\"}")), local: true, skip_key: true,
+        }
+        let r = web_record(move x, true)
+        assert r.status == 413 && !r.ok && r.error == "body_too_large" && r.req_bytes == 1025 && r.res_bytes == 80
+        assert r.key.is_empty() && r.request is .None && r.redacted && !r.target.contains("SECRET")
+        assert !bytes_of(record_line(r)).contains("SECRET")
+
+        // Local rejections alone never create or overwrite a quota snapshot.
+        let local_quota = tmp.join("local-quota.json")?
+        let qch = std.sync.Channel.new<Note>(2)
+        defer std.sync.Channel.release(move qch)
+        let _ = qch.send(Note.Web(Exchange { status: 413, provider: "claude", error: "body_too_large", local: true, skip_key: true }))
+        let _ = qch.send(Note.Web(Exchange { status: 503, provider: "claude", error: "too_many_connections", local: true, skip_key: true }))
+        std.sync.Channel.close(qch)
+        let no_log: Option<std.os.Fd> = .None
+        defer { match move no_log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+        assert !record_session(RecorderPlan { quota_out: local_quota.clone() }, no_log, qch)
+        assert !std.sys.Fs.exists(local_quota)?
+
+        // Local rejections do not break loose or strict replay cassettes.
+        let log = Option.Some(open_log(log_path)?)
+        defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+        let ch = std.sync.Channel.new<Note>(4)
+        defer std.sync.Channel.release(move ch)
+        let _ = ch.send(Note.Web(Exchange {
+            at_ns: 1_700_000_000_000_000_000, method: "POST", target: "/v1/echo", status: 200,
+            req_bytes: 1024, res_bytes: 10, request: std.bytes.of_str("ok"), kept: std.bytes.Bytes.from_vec(std.bytes.of_str("answer")),
+        }))
+        let _ = ch.send(Note.Web(Exchange {
+            at_ns: 1_700_000_001_000_000_000, method: "POST", target: "/v1/echo?k=sk-ant-SECRET999999", status: 413,
+            req_bytes: 1025, res_bytes: 50, error: "body_too_large", local: true, skip_key: true,
+            kept: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"type\":\"error\"}")),
+        }))
+        let _ = ch.send(Note.Web(Exchange {
+            at_ns: 1_700_000_002_000_000_000, method: "POST", target: "/v1/down", status: 502,
+            req_bytes: 2, res_bytes: 50, request: std.bytes.of_str("{}"), error: "upstream_unreachable",
+            omitted: "no answer came", local: true,
+        }))
+        std.sync.Channel.close(ch)
+        assert !record_session(RecorderPlan { log: log_path.clone(), quota_out: quota_path.clone(), requests: true }, log, ch)
+        // Strict replay ignores skip_key 413 while still tracking 502 no-answer records.
+        let loose = Cassette.load(log_path, "http", false)?
+        assert (try loose.play(cassette_key("POST", "/v1/echo", "ok"))).is_ok()
+        assert (try loose.play(cassette_key("POST", "/v1/down", "{}"))).is_err()
+        let strict = Cassette.load(log_path, "http", true)?
+        assert (try strict.play(cassette_key("POST", "/v1/echo", "ok"))).is_ok()
+        assert (try strict.play(cassette_key("POST", "/v1/down", "{}"))).is_err()
+        let verdict = strict.verdict() ?? ""
+        assert verdict.contains("1 answers have no body to replay") && !verdict.contains("never asked for")
+    }
+}
+
+test "stats handles empty, whitespace, corrupt lines and 4xx/5xx breakdowns" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-stats")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let empty = tmp.join("empty.jsonl")?
+        std.sys.Fs.write_atomic(empty, "")?
+        let s0 = stats_of(empty)?
+        assert s0.calls == 0 && s0.errors == 0 && s0.bad_lines == 0 && s0.status_4xx == 0 && s0.status_5xx == 0
+
+        let blank = tmp.join("blank.jsonl")?
+        std.sys.Fs.write_atomic(blank, "\n  \r\n\t\n")?
+        let sb = stats_of(blank)?
+        assert sb.calls == 0 && sb.bad_lines == 0
+
+        let mixed = tmp.join("mixed.jsonl")?
+        let rows = std.bytes.Bytes.new()
+        rows.push_bytes(record_line(web_record(Exchange { at_ns: 1_700_000_000_000_000_000, method: "POST", target: "/v1/echo", status: 200, tokens: Tokens { input: 100, output: 20 } }, false)).view_of())
+        rows.push_str("\n  \n{corrupt json\n{\"kind\":\"other\"}\n")
+        rows.push_bytes(record_line(web_record(Exchange { at_ns: 0, method: "POST", target: "/v1/echo", status: 413, req_bytes: 1025, error: "body_too_large", local: true, skip_key: true }, false)).view_of())
+        rows.push_bytes(record_line(web_record(Exchange { at_ns: 1_700_000_010_000_000_000, method: "POST", target: "/v1/echo", status: 508, error: "loop_detected", tripped: true, local: true }, false)).view_of())
+        rows.push_bytes(record_line(web_record(Exchange { at_ns: 1_700_000_020_000_000_000, method: "GET", target: "/v1/slow", status: 504, error: "upstream_timeout", omitted: "no answer came", local: true }, false)).view_of())
+        rows.push_str("{\"kind\":\"http\",\"truncated")
+        std.sys.Fs.write_atomic(mixed, rows.view_of())?
+
+        let s = stats_of(mixed)?
+        assert s.calls == 4 && s.http_calls == 4 && s.errors == 3 && s.status_4xx == 1 && s.status_5xx == 2 && s.loop_trips == 1 && s.bad_lines == 3
+        assert s.error_counts.lookup("413") == .Some(1) && s.error_counts.lookup("loop_detected") == .Some(1) && s.error_counts.lookup("504") == .Some(1)
+        assert s.burn_tokens_per_min == 120.0
+        let txt = stats_text(s)
+        assert txt.contains("errors 3 (4xx 1, 5xx 2)") && txt.contains("errors by code: 413=1, 504=1, loop_detected=1")
+    }
+}

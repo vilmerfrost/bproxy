@@ -63,6 +63,8 @@ pub struct Stats {
     pub burn_tokens_per_min: f64 = 0.0,
     pub loop_trips: u64 = 0,
     pub status_429: u64 = 0,
+    pub status_4xx: u64 = 0,
+    pub status_5xx: u64 = 0,
     pub replayed: u64 = 0,
     pub redacted: u64 = 0,
     pub req_bytes: u64 = 0,
@@ -92,7 +94,15 @@ pub fn Counter.new() -> Counter { Counter { spots: std.OrderedMap.new<str, Tally
 /// `POST /v1/messages` or `tools/call read_file`. A query would make every call its own endpoint.
 pub fn spot_name(r: RecordMeta) -> str {
     let end = std.bytes.find_byte(r.target, 0, r.target.len(), '?')
-    if r.target.is_empty() { r.method.clone() } else { "${r.method} ${r.target[0..end]}" }
+    if r.target.is_empty() {
+        if !r.method.is_empty() { r.method.clone() }
+        else if !r.error.is_empty() { clean_text(r.error) }
+        else { "(unknown)" }
+    } else if r.method.is_empty() {
+        r.target[0..end].clone()
+    } else {
+        "${r.method} ${r.target[0..end]}"
+    }
 }
 
 /// Keep arbitrary error messages out of the map and give each failed call one bucket.
@@ -129,12 +139,16 @@ pub fn Counter.add(mut c: Counter, r: RecordMeta) {
     if r.loop_tripped { c.stats.loop_trips += 1 }
     // Our own answers say nothing about the provider.
     if r.status == 429 && !r.loop_tripped { c.stats.status_429 += 1 }
+    if r.status >= 400 && r.status < 500 { c.stats.status_4xx += 1 }
+    if r.status >= 500 && r.status < 600 { c.stats.status_5xx += 1 }
     if r.replayed { c.stats.replayed += 1 }
     if r.redacted { c.stats.redacted += 1 }
     c.stats.req_bytes += r.req_bytes
     c.stats.res_bytes += r.res_bytes
-    if c.from_ms == 0 || r.ts_ms < c.from_ms { c.from_ms = r.ts_ms; c.stats.first_ts = r.ts.clone() }
-    if r.ts_ms >= c.to_ms { c.to_ms = r.ts_ms; c.stats.last_ts = r.ts.clone() }
+    if r.ts_ms > 0 {
+        if c.from_ms == 0 || r.ts_ms < c.from_ms { c.from_ms = r.ts_ms; c.stats.first_ts = r.ts.clone() }
+        if r.ts_ms >= c.to_ms { c.to_ms = r.ts_ms; c.stats.last_ts = r.ts.clone() }
+    }
     if r.loop_tripped { return }
     if !r.replayed {
         c.stats.input_tokens += r.input_tokens
@@ -182,7 +196,14 @@ pub fn Counter.sum(move c: Counter, bad_lines: u64) -> Stats {
 }
 
 pub fn stats_text(s: Stats) -> str {
-    let out = "calls ${s.calls} (http ${s.http_calls}, mcp ${s.mcp_calls}), errors ${s.errors}, loops broken ${s.loop_trips}, 429s ${s.status_429}\n"
+    let classes = if s.status_4xx > 0 || s.status_5xx > 0 { " (4xx ${s.status_4xx}, 5xx ${s.status_5xx})" } else { "" }
+    let out = "calls ${s.calls} (http ${s.http_calls}, mcp ${s.mcp_calls}), errors ${s.errors}$classes, loops broken ${s.loop_trips}, 429s ${s.status_429}\n"
+    if s.error_counts.len() > 0 {
+        let pairs: Vec<str> = []
+        s.error_counts.for_each { k, v => pairs.push("$k=$v") }
+        pairs.sort_by { (a: str, b: str) -> std.Ordering => a.cmp(b) }
+        out.push("errors by code: ${std.text.join(pairs, ", ")}\n")
+    }
     out.push("latency p50 ${s.p50_ms} ms, p95 ${s.p95_ms} ms; added by bproxy p50 ${s.overhead_p50_us} us, p95 ${s.overhead_p95_us} us\n")
     if s.ttft_p50_ms is .Some(a) && s.ttft_p95_ms is .Some(b) { out.push("first token p50 $a ms, p95 $b ms\n") }
     let writes = if s.cache_write_tokens > 0 { ", cache writes ${s.cache_write_tokens}" } else { "" }
