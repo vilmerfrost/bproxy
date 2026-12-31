@@ -7,10 +7,12 @@ const MAX_LINE: u64 = 268_435_456
 
 priv fn valid_record(r: Record) -> bool {
     if r.kind == "http" {
+        if !r.method.is_empty() && !is_http_token(r.method) { return false }
+        let has_error = !r.error.trim().is_empty()
         if r.status >= 100 && r.status <= 599 {
-            return !r.method.is_empty() || (r.status >= 400 && !r.error.is_empty())
+            return !r.method.is_empty() || (r.status >= 400 && has_error)
         }
-        return r.status == 0 && !r.method.is_empty() && (!r.error.is_empty() || !r.body_omitted.is_empty())
+        return r.status == 0 && !r.method.is_empty() && (has_error || !r.body_omitted.is_empty())
     }
     if r.kind == "mcp" {
         if r.from == "exchange" {

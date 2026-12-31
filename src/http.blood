@@ -544,14 +544,15 @@ priv fn Seat.replay(mut s: Seat, desk: Desk, r: Request, mut x: Exchange) -> boo
         x.tokens = Tokens { input: t.input_tokens, output: t.output_tokens, cached: t.cached_tokens, cache_write: t.cache_write_tokens, beside: t.total_tokens > t.input_tokens + t.output_tokens }
         x.headers = t.headers.clone()
         x.error = t.error.clone()
+        // Settle before writing the reply so a fast follow-up connection sees the updated breaker state.
+        let asked_for_tool = desk.plan.max_loops > 0 && body_asks_for_tool(body, t.stream)
+        desk.settle(r, x, asked_for_tool)
         let sent = s.say(replay_answer(t, body, r).view_of())
         x.ttft_ns = std.sys.Clock.now() - r.t0
         x.elapsed_ns = x.ttft_ns
         x.res_bytes = body.len()
         if !sent { x.error = "client_gone" }
         if !desk.plan.recorder.log.is_empty() { x.kept = std.bytes.Bytes.from_vec(body.clone()) }
-        let asked_for_tool = desk.plan.max_loops > 0 && body_asks_for_tool(body, t.stream)
-        desk.settle(r, x, asked_for_tool)
         return sent && r.keep
     }
     let (code, why) = if found is .Err(none) { (none.code.clone(), none.why.clone()) } else { ("replay_miss", MISS.clone()) }

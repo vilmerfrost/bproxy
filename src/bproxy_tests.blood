@@ -788,3 +788,115 @@ test "body_asks_for_tool detects structural tool calls and ignores prose" {
         assert r.tool
     }
 }
+
+test "multiline SSE joins data lines per WHATWG spec for tool detection and usage" {
+    let multiline_calls = [
+        // Exact LF multiline repro
+        "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
+        // CRLF line endings
+        "data: {\"type\":\"content_block_start\",\r\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\r\n\r\n",
+        // Without leading space after data: and with double leading space
+        "data:{\"type\":\"content_block_start\",\ndata:  \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
+        // Interleaved comments and event/id/retry lines must NOT flush the event
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\n:keepalive\nid: 99\nretry: 5000\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
+        // EOF without trailing blank line (with single newline and with no newline at all)
+        "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n",
+        "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}",
+        // Empty data: line inside JSON whitespace
+        "data: {\"type\":\"content_block_start\",\ndata:\ndata: \ndata\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
+    ]
+    for sse in multiline_calls {
+        assert body_asks_for_tool(sse, true)
+        let r = Reader.new(true, 4096)
+        r.feed(sse, 10)
+        r.end(20)
+        assert r.tool
+        // Byte-by-byte feeding across CRLF and data: prefix boundaries must agree identically.
+        let r1 = Reader.new(true, 4096)
+        for i in 0..sse.len() { r1.feed(sse[i..i + 1], 10 + i) }
+        r1.end(1000)
+        assert r1.tool
+    }
+
+    // Multiline SSE prose mentioning tool keywords must NOT trigger tool detection.
+    let multiline_prose = [
+        "data: {\"type\":\"content_block_delta\",\n:keepalive\ndata: \"delta\":{\"type\":\"text_delta\",\ndata: \"text\":\"The tool_use and function_call fields are optional.\"}}\n\n",
+        "data: {\"choices\":[{\"delta\":{\r\ndata: \"content\":\"tool_calls and functionCall docs\"\r\ndata: },\"finish_reason\":null}]}\r\n\r\n",
+        "data: {\"type\":\"content_block_delta\",\ndata: \"delta\":{\"type\":\"text_delta\",\"text\":\"function_call\"}}\n",
+    ]
+    for sse in multiline_prose {
+        assert !body_asks_for_tool(sse, true)
+        let r = Reader.new(true, 4096)
+        r.feed(sse, 10)
+        r.end(20)
+        assert !r.tool
+    }
+
+    // Multiline SSE also parses usage, model, error, and first_token_ns.
+    let usage_sse = "event: message_start\r\ndata: {\"type\":\"message_start\",\r\n:comment\r\ndata: \"message\":{\"model\":\"claude-multi\",\"usage\":{\"input_tokens\":17}}}\r\n\r\ndata: {\"type\":\"content_block_delta\",\r\ndata: \"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\r\n\r\ndata: {\"type\":\"message_delta\",\r\ndata: \"usage\":{\"output_tokens\":29}}\r\n\r\n"
+    let ru = Reader.new(true, 4096)
+    ru.feed(usage_sse, 55)
+    ru.end(99)
+    assert !ru.tool && ru.model == "claude-multi" && ru.tokens.input == 17 && ru.tokens.output == 29 && ru.first_token_ns == 55
+
+    // Oversized multiline SSE event (> MAX_EVENT) is dropped without unbounded growth, resets on blank line, and subsequent events still parse.
+    let huge = std.bytes.Bytes.with_capacity(MAX_EVENT + 16_384)
+    for _ in 0..1050 {
+        huge.push_str("data: ")
+        for _ in 0..1024 { huge.push_byte('a') }
+        huge.push_byte('\n')
+    }
+    huge.push_str("\ndata: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"ls\",\"input\":{}}}\n\n")
+    assert body_asks_for_tool(huge.view_of(), true)
+    let rh = Reader.new(true, 0)
+    rh.feed(huge.view_of(), 1)
+    rh.end(2)
+    assert rh.tool
+
+    // Oversized single data: line followed by blank line resets cleanly; oversized :comment does not corrupt current data event.
+    let huge_comment = std.bytes.Bytes.with_capacity(MAX_EVENT + 4096)
+    huge_comment.push_str("data: {\"type\":\"content_block_start\",\n:")
+    for _ in 0..MAX_EVENT + 16 { huge_comment.push_byte('z') }
+    huge_comment.push_str("\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"ls\",\"input\":{}}}\n\n")
+    let rc = Reader.new(true, 0)
+    rc.feed(huge_comment.view_of(), 1)
+    rc.end(2)
+    assert rc.tool
+}
+
+test "strict RFC 9110 HTTP method and status validation in stats and cassette loading" {
+    assert is_http_token("GET") && is_http_token("POST") && is_http_token("M-SEARCH") && is_http_token("PROPFIND")
+    for bad_m in ["", " ", "\t", "GET POST", "GET\r\n", " GET", "GET ", "GET/1", "GET:1", "GÉT"] {
+        assert !is_http_token(bad_m)
+    }
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-method")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Exact Astra repro: space method and multi-word method count as bad_lines, never calls/errors.
+        let space_path = tmp.join("space.jsonl")?
+        std.sys.Fs.write_atomic(space_path, "{\"kind\":\"http\",\"method\":\" \",\"status\":200}\n")?
+        let ss = stats_of(space_path)?
+        assert ss.calls == 0 && ss.errors == 0 && ss.bad_lines == 1
+        assert (try Cassette.load(space_path, "http", true)).is_err()
+
+        let bad_methods = tmp.join("bad-methods.jsonl")?
+        std.sys.Fs.write_atomic(
+            bad_methods,
+            "{\"kind\":\"http\",\"method\":\" \",\"status\":200}\n{\"kind\":\"http\",\"method\":\"\\t\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET POST\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET\\r\\n\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GÉT\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET/1\",\"status\":200}\n{\"kind\":\"http\",\"method\":\" \",\"status\":400,\"error\":\"bad_request\"}\n{\"kind\":\"http\",\"method\":\" \",\"status\":0,\"error\":\"client_gone\"}\n{\"kind\":\"http\",\"method\":\"\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"\",\"status\":400,\"error\":\" \"}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":99}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":600}\n",
+        )?
+        let sb = stats_of(bad_methods)?
+        assert sb.calls == 0 && sb.http_calls == 0 && sb.errors == 0 && sb.bad_lines == 12
+
+        // Genuine empty-method local refusals (400, 431, 503) and status=0 transport error remain valid.
+        let refusals = tmp.join("refusals.jsonl")?
+        let rows = std.bytes.Bytes.new()
+        rows.push_bytes(record_line(web_record(Exchange { status: 400, error: "bad_request", local: true, skip_key: true }, false)).view_of())
+        rows.push_bytes(record_line(web_record(Exchange { status: 431, error: "head_too_large", local: true, skip_key: true }, false)).view_of())
+        rows.push_bytes(record_line(web_record(Exchange { status: 503, error: "too_many_connections", local: true, skip_key: true }, false)).view_of())
+        std.sys.Fs.write_atomic(refusals, rows.view_of())?
+        let sr = stats_of(refusals)?
+        assert sr.calls == 3 && sr.http_calls == 3 && sr.errors == 3 && sr.status_4xx == 2 && sr.status_5xx == 1 && sr.bad_lines == 0
+    }
+}

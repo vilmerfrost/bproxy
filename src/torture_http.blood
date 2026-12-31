@@ -934,3 +934,91 @@ pub fn check_replay_breaker_and_stats(l: Lab, u: Upstream) -> str needs { std.sy
     same("400 plus incomplete stubs stats", "${smix.calls} ${smix.errors} ${smix.status_4xx} ${smix.bad_lines}", "1 1 1 3")?
     "replay breaker enforces --max-loops 1 and 6 under --replay/--strict-replay (HTTP+MCP) with exit 0; incomplete JSONL counts as bad_lines while real 400 logs stay counted"
 }
+
+priv fn path_loop_run(l: Lab, args: Vec<str>, path: str, count: u64) -> (Vec<Reply>, Ran) needs { std.sys.Net, std.os.Libc, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let p = l.serve(args)?
+    let port = p.port
+    let replies = try {
+        let out: Vec<Reply> = []
+        for _ in 0..count { out.push(fetch(port, "POST", path, "", "same")?) }
+        out
+    }
+    let ended = Running.stop(move p)?
+    (replies?, ended)
+}
+
+priv fn check_multiline_sse_case(l: Lab, u: Upstream, path: str, label: str, expect_loop: bool)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw }
+{
+    let log = l.path("sse_$label.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--max-loops", "1", "--log", log.clone()])?
+    let port = p.port
+    let live = try {
+        let first = fetch(port, "POST", path, "", "same")?
+        let _ = wait_records(log, 1)?
+        let second = fetch(port, "POST", path, "", "same")?
+        [first, second]
+    }
+    let live_end = Running.stop(move p)?
+    let live = live?
+    same_count("$label live #1", live[0].status, 200)?
+    if expect_loop {
+        same_count("$label live #2 tripped", live[1].status, 508)?
+        need(live[1].text().contains("\"loop_detected\"") && live[1].text().contains("\"tool_loop\""), "$label live 508 body wrong: ${live[1].text()}")?
+    } else {
+        same_count("$label live #2 ok", live[1].status, 200)?
+    }
+    need(live_end.code() == 0, "$label live proxy exited ${live_end.code()}: ${live_end.err}")?
+    let _ = wait_records(log, 2)?
+
+    for strict in [false, true] {
+        let args: Vec<str> = if strict { ["--replay", log.clone(), "--strict-replay", "--max-loops", "1"] } else { ["--replay", log.clone(), "--max-loops", "1"] }
+        let (rep, ended) = path_loop_run(l, args, path, 2)?
+        same_count("$label replay #1 (strict=$strict)", rep[0].status, 200)?
+        if expect_loop {
+            same_count("$label replay #2 tripped (strict=$strict)", rep[1].status, 508)?
+            need(rep[1].text().contains("\"loop_detected\"") && rep[1].text().contains("\"tool_loop\""), "$label replay 508 body wrong: ${rep[1].text()}")?
+        } else {
+            same_count("$label replay #2 ok (strict=$strict)", rep[1].status, 200)?
+        }
+        need(ended.code() == 0, "$label replay (strict=$strict) exited ${ended.code()}: ${ended.err}")?
+    }
+}
+
+priv fn check_strict_method_stats(l: Lab) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Flaw } {
+    for (name, line) in [
+        ("space_method", "{\"kind\":\"http\",\"method\":\" \",\"status\":200}\n"),
+        ("two_word_method", "{\"kind\":\"http\",\"method\":\"GET POST\",\"status\":200}\n"),
+    ] {
+        let path = l.path("$name.jsonl")
+        try { std.sys.Fs.write_atomic(path, line)? } catch { e => fail flaw_io("cannot write $name.jsonl", e) }
+        let s = decode_stats(l, path)?
+        same("$name stats", "${s.calls} ${s.errors} ${s.bad_lines}", "0 0 1")?
+    }
+
+    let bad_batch = l.path("bad_methods.jsonl")
+    let bad_lines = "{\"kind\":\"http\",\"method\":\" \",\"status\":200}\n{\"kind\":\"http\",\"method\":\"\\t\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET POST\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET\\r\\n\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GÉT\",\"status\":200}\n{\"kind\":\"http\",\"method\":\" \",\"status\":400,\"error\":\"bad_request\"}\n{\"kind\":\"http\",\"method\":\"\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":99}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":600}\n"
+    try { std.sys.Fs.write_atomic(bad_batch, bad_lines)? } catch { e => fail flaw_io("cannot write bad_methods.jsonl", e) }
+    let sb = decode_stats(l, bad_batch)?
+    same("bad methods batch stats", "${sb.calls} ${sb.errors} ${sb.bad_lines}", "0 0 9")?
+
+    let refusals = l.path("empty_refusals.jsonl")
+    let rows = std.bytes.Bytes.new()
+    rows.push_bytes(record_line(web_record(Exchange { status: 400, error: "bad_request", local: true, skip_key: true }, false)).view_of())
+    rows.push_bytes(record_line(web_record(Exchange { status: 431, error: "head_too_large", local: true, skip_key: true }, false)).view_of())
+    rows.push_bytes(record_line(web_record(Exchange { status: 503, error: "too_many_connections", local: true, skip_key: true }, false)).view_of())
+    try { std.sys.Fs.write_atomic(refusals, rows.view_of())? } catch { e => fail flaw_io("cannot write empty_refusals.jsonl", e) }
+    let sr = decode_stats(l, refusals)?
+    same("empty-method refusals stats", "${sr.calls} ${sr.errors} ${sr.status_4xx} ${sr.status_5xx} ${sr.bad_lines}", "3 3 2 1 0")?
+}
+
+pub fn check_multiline_sse_and_methods(l: Lab, u: Upstream) -> str
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw }
+{
+    check_multiline_sse_case(l, u, "/v1/sse-multiline-tool", "tool_lf", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-multiline-crlf", "tool_crlf", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-multiline-eof", "tool_eof", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-multiline-prose", "prose", false)?
+    check_strict_method_stats(l)?
+    "multiline SSE tool detection works across live/--replay/--strict-replay (LF, CRLF, comments, EOF, prose control) and stats enforces RFC 9110 HTTP method tokens"
+}

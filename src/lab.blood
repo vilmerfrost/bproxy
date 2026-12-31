@@ -259,8 +259,20 @@ priv fn json_answer(fd: std.os.Fd, status: str, extra: str, body: str) -> bool n
 /// A response with secrets in every place where one can hide.
 pub const LEAKY: str = "{\"id\":\"msg_2\",\"model\":\"claude-sample-1\",\"content\":[{\"type\":\"text\",\"text\":\"use ghp_responseSECRETaaaaaaaaaaaaaaaaaaaa1 now\\nsk-ant-api03-responseSECRETbbbbbbbbbbbb\"}],\"api_key\":\"plainresponseSECRETcccc\",\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}"
 
+priv fn play_sse_multiline(fd: std.os.Fd, path: str) -> Option<bool> needs { std.sys.Net } {
+    let body = match path {
+        "/v1/sse-multiline-tool" => "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
+        "/v1/sse-multiline-crlf" => "event: content_block_start\r\ndata:{\"type\":\"content_block_start\",\r\n:keepalive\r\nid: 7\r\nretry: 1000\r\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\r\n\r\n",
+        "/v1/sse-multiline-eof" => "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}",
+        "/v1/sse-multiline-prose" => "data: {\"type\":\"content_block_delta\",\n:keepalive\ndata: \"delta\":{\"type\":\"text_delta\",\ndata: \"text\":\"The tool_use and function_call fields are optional.\"}}\n\n",
+        _ => return .None,
+    }
+    .Some(tell(fd, "$STREAM_HEAD\r\n${chunk(body)}0\r\n\r\n"))
+}
+
 priv fn play(u: Upstream, fd: std.os.Fd, h: Head, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
     let path = h.target.split("?")[0].clone()
+    if play_sse_multiline(fd, path) is .Some(ok) { return ok }
     match path {
         "/v1/conflict" => tell(fd, "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
         "/v1/invalid-reason" => tell(fd, "HTTP/1.1 200 OK\nInjected: true\r\nContent-Length: 0\r\n\r\n"),

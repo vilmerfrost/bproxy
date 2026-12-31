@@ -257,10 +257,12 @@ pub fn stats_of(path: str) -> Stats needs { std.sys.Fs } fails { Trouble } {
 /// Reject truncated or hand-crafted stub objects that lack core status/outcome fields.
 priv fn valid_meta(r: RecordMeta) -> bool {
     if r.kind == "http" {
+        if !r.method.is_empty() && !is_http_token(r.method) { return false }
+        let has_error = !r.error.trim().is_empty()
         if r.status >= 100 && r.status <= 599 {
-            return !r.method.is_empty() || (r.status >= 400 && !r.error.is_empty())
+            return !r.method.is_empty() || (r.status >= 400 && has_error)
         }
-        return r.status == 0 && !r.method.is_empty() && !r.error.is_empty()
+        return r.status == 0 && !r.method.is_empty() && has_error
     }
     if r.kind == "mcp" {
         if r.from == "exchange" {

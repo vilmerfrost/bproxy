@@ -55,6 +55,13 @@ priv fn is_token(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || std.bytes.find_byte(extra, 0, extra.len(), b) < extra.len()
 }
 
+/// Whether `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
+pub fn is_http_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !is_token(s.byte(i)) { return false } }
+    true
+}
+
 priv fn header_lines(d: [u8], from: u64, mut h: Head) fails { BadHead } {
     let at = from
     while at < d.len() {
