@@ -117,7 +117,7 @@ test "usage of every dialect" {
 }
 
 test "the first token is not the greeting, and events may be cut anywhere" {
-    let text = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\r\n\r\ndata: {\"type\":\"ping\"}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"a\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}"
+    let text = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\r\n\r\ndata: {\"type\":\"ping\"}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"a\"}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n"
     let first = std.bytes.find(text, 0, text.len(), "\"a\"")
     for step in 1..60 {
         let r = Reader.new(true, 10)
@@ -127,6 +127,12 @@ test "the first token is not the greeting, and events may be cut anywhere" {
         assert r.tokens.input == 7 && r.tokens.output == 9 && r.model == "m"
         assert r.first_token_ns + step > first && r.over && r.kept.is_empty()
     }
+    // An uncommitted trailing event at EOF (without terminating blank line) is discarded per WHATWG EventSource spec.
+    let cut = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\r\n\r\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n"
+    let rc = Reader.new(true, 10)
+    rc.feed(cut, 1)
+    rc.end(2)
+    assert rc.tokens.input == 7 && rc.tokens.output == 1 && rc.model == "m"
 }
 
 test "the breaker counts within its window" {
@@ -872,9 +878,8 @@ test "multiline SSE joins data lines per WHATWG spec for tool detection and usag
         "data:{\"type\":\"content_block_start\",\ndata:  \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
         // Interleaved comments and event/id/retry lines must NOT flush the event
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\n:keepalive\nid: 99\nretry: 5000\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
-        // EOF without trailing blank line (with single newline and with no newline at all)
-        "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n",
-        "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}",
+        // Terminated OpenAI choices finish_reason tool_calls event
+        "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n",
         // Empty data: line inside JSON whitespace
         "data: {\"type\":\"content_block_start\",\ndata:\ndata: \ndata\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
     ]
@@ -889,6 +894,28 @@ test "multiline SSE joins data lines per WHATWG spec for tool detection and usag
         for i in 0..sse.len() { r1.feed(sse[i..i + 1], 10 + i) }
         r1.end(1000)
         assert r1.tool
+    }
+
+    // Per WHATWG EventSource spec, pending buffered data at EOF without a terminating blank line MUST be discarded.
+    let uncommitted_eof = [
+        "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n",
+        "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\r\n",
+        "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\r",
+        "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}",
+        "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n",
+        "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}",
+        "data: {\"stop_reason\":\rdata: \"tool_use\"}\r",
+    ]
+    for sse in uncommitted_eof {
+        assert !body_asks_for_tool(sse, true)
+        let r = Reader.new(true, 4096)
+        r.feed(sse, 10)
+        r.end(20)
+        assert !r.tool
+        let r1 = Reader.new(true, 4096)
+        for i in 0..sse.len() { r1.feed(sse[i..i + 1], 10 + i) }
+        r1.end(1000)
+        assert !r1.tool
     }
 
     // Multiline SSE prose mentioning tool keywords must NOT trigger tool detection.
@@ -975,10 +1002,9 @@ test "strict RFC 9110 HTTP method and status validation in stats and cassette lo
 }
 
 test "WHATWG SSE bare CR, mixed endings, leading UTF-8 BOM, and 1 MiB live/replay parity" {
-    // 1. Bare CR and mixed CR/LF/CRLF cases (including exact Astra repro).
+    // 1. Bare CR and mixed CR/LF/CRLF cases (terminated events dispatch; single trailing CR at EOF is discarded).
     let cr_cases = [
         "data: {\"stop_reason\":\rdata: \"tool_use\"}\r\r",
-        "data: {\"stop_reason\":\rdata: \"tool_use\"}\r",
         "data: {\"stop_reason\":\r\ndata: \"tool_use\"}\r\n\n",
         "data: {\"stop_reason\":\ndata: \"tool_use\"}\n\r",
         "data: {\"stop_reason\":\rdata: \"tool_use\"}\r\r\n",
@@ -1311,4 +1337,133 @@ test "contradictory CLI target combinations fail with exit 2 including under BPR
         assert http_command(["--upstream", "http://127.0.0.1:1"], true, mut refused)? == 78
         assert mcp_command(["--replay", "tape.jsonl"], true, mut refused)? == 78
     }
+}
+
+test "multiline SSE and multiline JSON/YAML secrets are redacted idempotently with zero false positives" {
+    // 1. Exact Astra Stress #5 repro across LF, CRLF, bare CR, no-space/double-space data:, comments, BOM, and EOF.
+    let sse_cases: Vec<(str, str)> = [
+        (
+            "data: {\"password\":\ndata: \"SECRET_MULTILINE\"}\n\n",
+            "data: {\"password\":\ndata: \"[REDACTED]\"}\n\n",
+        ),
+        (
+            "data: {\"password\":\r\ndata: \"SECRET_MULTILINE\"}\r\n\r\n",
+            "data: {\"password\":\r\ndata: \"[REDACTED]\"}\r\n\r\n",
+        ),
+        (
+            "data: {\"password\":\rdata: \"SECRET_MULTILINE\"}\r\r",
+            "data: {\"password\":\rdata: \"[REDACTED]\"}\r\r",
+        ),
+        (
+            "data:{\"password\":\ndata:\"SECRET_MULTILINE\"}\n\n",
+            "data:{\"password\":\ndata:\"[REDACTED]\"}\n\n",
+        ),
+        (
+            "data: {\"password\":\ndata:  \"SECRET_MULTILINE\"}\n\n",
+            "data: {\"password\":\ndata:  \"[REDACTED]\"}\n\n",
+        ),
+        (
+            "event: msg\ndata: {\"password\":\n:keepalive\nid: 7\ndata: \"SECRET_MULTILINE\"}\n\n",
+            "event: msg\ndata: {\"password\":\n:keepalive\nid: 7\ndata: \"[REDACTED]\"}\n\n",
+        ),
+        // Uncommitted multiline SSE event at EOF MUST still be redacted before reaching disk.
+        (
+            "data: {\"password\":\ndata: \"SECRET_MULTILINE\"}\n",
+            "data: {\"password\":\ndata: \"[REDACTED]\"}\n",
+        ),
+        (
+            "data: {\"password\":\ndata: \"SECRET_MULTILINE\"}",
+            "data: {\"password\":\ndata: \"[REDACTED]\"}",
+        ),
+        // Broken/truncated JSON inside multiline SSE falls back to multiline KV scrubber.
+        (
+            "data: {\"password\":\ndata: \"SECRET_MULTILINE\"\n\n",
+            "data: {\"password\":\ndata: \"[REDACTED]\"\n\n",
+        ),
+        // Nested multiline secret object collapses cleanly.
+        (
+            "data: {\"api_key\": {\ndata:   \"nested\": \"SECRET_MULTILINE\"\ndata: }, \"ok\": true}\n\n",
+            "data: {\"api_key\": \"[REDACTED]\", \"ok\": true}\n\n",
+        ),
+    ]
+    for (raw, want) in sse_cases {
+        // Test BOTH events=true (text/event-stream) AND events=false (plain/non-SSE content-type with data: lines).
+        for events in [true, false] {
+            let .Some(c1) = clean_body(raw, events) else { assert false; return }
+            let out1 = bytes_of(c1.out)
+            assert out1 == want && c1.hits > 0 && !out1.contains("SECRET")
+            // Strict idempotency: scrub(scrub(x)) == scrub(x) with 0 second-pass hits.
+            let .Some(c2) = clean_body(out1, events) else { assert false; return }
+            assert bytes_of(c2.out) == out1 && c2.hits == 0
+        }
+    }
+
+    // Leading UTF-8 BOM on multiline SSE preserves BOM and redacts secret.
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(0xEF)
+    bom.push_byte(0xBB)
+    bom.push_byte(0xBF)
+    bom.push_str("data: {\"password\":\ndata: \"SECRET_MULTILINE\"}\n\n")
+    let .Some(cb1) = clean_body(bom.view_of(), true) else { assert false; return }
+    let bout1 = cb1.out.into_vec()
+    assert cb1.hits > 0 && !text_of(bout1).contains("SECRET") && text_of(bout1).contains("[REDACTED]")
+    let .Some(cb2) = clean_body(bout1, true) else { assert false; return }
+    assert cb2.out.view_of() == bout1 && cb2.hits == 0
+
+    // Token split across two multiline SSE events is withheld.
+    let split_multi = "data: {\"delta\":\ndata: {\"text\":\"sk-ant-a\"}}\n\ndata: {\"delta\":\ndata: {\"text\":\"pi03-xyzSECRET\"}}\n\n"
+    assert clean_body(split_multi, true).is_none()
+
+    // 2. Ordinary multiline JSON and YAML/partial-JSON key-value secrets outside SSE.
+    let auth1 = synth_cred("Bearer ", "SECRET_AUTH123")
+    let auth2 = synth_cred("Bearer ", "SECRET_BEARER_12345")
+    let non_sse_cases = [
+        "{\n  \"password\":\n  \"SECRET_JSON\",\n  \"token\":\n  \"SECRET_TOK\",\n  \"api_key\":\n  \"SECRET_KEY\",\n  \"secret\":\n  \"SECRET_SEC\",\n  \"authorization\":\n  \"$auth1\"\n}",
+        "\"password\":\n  \"SECRET_BROKEN_JSON\"\n\"api_key\":\n  \"SECRET_BROKEN_2\"",
+        "\"authorization\":\n  \"$auth2\"",
+        "password:\n  \"SECRET_YAML_Q\"\ntoken:\n  SECRET_YAML_BARE\n",
+        "credentials:\n  username: alice\n  password:\n    SECRET_NESTED_YAML\n",
+        "{\"p\\u0061ssword\":\n  \"SECRET_ESCAPED\"}",
+    ]
+    for raw in non_sse_cases {
+        let .Some(c1) = clean_body(raw, false) else { assert false; return }
+        let out1 = bytes_of(c1.out)
+        assert c1.hits > 0 && !out1.contains("SECRET") && out1.contains(MARK)
+        let .Some(c2) = clean_body(out1, false) else { assert false; return }
+        assert bytes_of(c2.out) == out1 && c2.hits == 0
+    }
+    // Nested YAML mapping keeps non-secret sibling fields untouched.
+    let .Some(cy) = clean_body("credentials:\n  username: alice\n  password:\n    SECRET_NESTED_YAML\n", false) else { assert false; return }
+    assert bytes_of(cy.out) == "credentials:\n  username: alice\n  password:\n    [REDACTED]\n"
+
+    // 3. Harmless controls MUST NOT be redacted (hits == 0, byte-for-byte identical).
+    let harmless_sse = [
+        "data: {\"message\":\ndata: \"hello world\"}\n\n",
+        "data: {\"max_tokens\":\ndata: 100}\n\n",
+        "data: {\"usage\":\ndata: {\"input_tokens\": 10, \"output_tokens\": 20}}\n\n",
+    ]
+    for raw in harmless_sse {
+        let .Some(c) = clean_body(raw, true) else { assert false; return }
+        assert bytes_of(c.out) == raw && c.hits == 0
+    }
+    let harmless_text = [
+        "{\n  \"message\":\n  \"hello\",\n  \"max_tokens\":\n  50\n}",
+        "Remember to reset your password:\nPlease contact support.\n",
+        "password:\n  null\n",
+        "\"password\":\n  \"\"\n",
+        "\"password\":\n  \"[REDACTED]\"\n",
+    ]
+    for raw in harmless_text {
+        let .Some(c) = clean_body(raw, false) else { assert false; return }
+        assert bytes_of(c.out) == raw && c.hits == 0
+    }
+
+    // 4. Full web_record sets redacted=true and record_line emits zero secret bytes.
+    let sse_raw = "data: {\"password\":\ndata: \"SECRET_MULTILINE\"}\n\n"
+    let rec = web_record(Exchange {
+        method: "POST", target: "/v1/stream", status: 200, events: true,
+        kept: std.bytes.Bytes.from_vec(std.bytes.of_str(sse_raw)), res_bytes: sse_raw.len(),
+    }, false)
+    assert rec.redacted && (rec.body ?? "") == "data: {\"password\":\ndata: \"[REDACTED]\"}\n\n"
+    assert !bytes_of(record_line(rec)).contains("SECRET_MULTILINE")
 }

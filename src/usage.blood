@@ -391,18 +391,17 @@ pub fn body_asks_for_tool(d: [u8], events: bool) -> bool {
 }
 
 /// The body is over. A whole answer is read now, if it was small enough to keep.
-pub fn Reader.end(mut r: Reader, now_ns: u64) {
+pub fn Reader.end(mut r: Reader, _now_ns: u64) {
     if r.events {
-        if r.bom_pos > 0 && r.bom_pos < 3 {
-            let matched = r.bom_pos.to_u64()
-            r.bom_pos = 3
-            r.feed_sse_bytes(UTF8_BOM[0..matched], now_ns)
-        }
+        // Per WHATWG EventSource spec, pending buffered data at EOF without a
+        // terminating blank line is discarded and never dispatched as an event.
+        r.bom_pos = 3
         r.pending_cr = false
-        if !r.skipping && !r.line.is_empty() { r.end_line(now_ns) }
         r.line.clear()
         r.skipping = false
-        r.flush_event(now_ns)
+        r.data.has = false
+        r.data.over = false
+        r.data.buf.clear()
         return
     }
     if r.over || r.kept.is_empty() { return }

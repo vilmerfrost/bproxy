@@ -310,12 +310,22 @@ priv fn play_sse_multiline(fd: std.os.Fd, path: str) -> Option<bool> needs { std
     if path == "/v1/sse-1mib-crlf" { return .Some(send_chunked_bytes(fd, padded_sse_tool(MAX_EVENT, "\r\n").view_of())) }
     if path == "/v1/sse-1mib-plus1-lf" { return .Some(send_chunked_bytes(fd, padded_sse_tool(MAX_EVENT + 1, "\n").view_of())) }
     if path == "/v1/sse-1mib-plus1-crlf" { return .Some(send_chunked_bytes(fd, padded_sse_tool(MAX_EVENT + 1, "\r\n").view_of())) }
+    if path == "/v1/json-multiline-secret" {
+        return .Some(json_answer(fd, "200 OK", "", "{\n  \"password\":\n  \"SECRET_MULTILINE\",\n  \"api_key\":\n  \"SECRET_API_KEY\",\n  \"ok\": true\n}"))
+    }
     let body = match path {
         "/v1/sse-multiline-tool" => "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
         "/v1/sse-multiline-crlf" => "event: content_block_start\r\ndata:{\"type\":\"content_block_start\",\r\n:keepalive\r\nid: 7\r\nretry: 1000\r\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\r\n\r\n",
         "/v1/sse-multiline-eof" => "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}",
+        "/v1/sse-eof-single-lf" => "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n",
+        "/v1/sse-terminated-tool" => "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n",
         "/v1/sse-multiline-prose" => "data: {\"type\":\"content_block_delta\",\n:keepalive\ndata: \"delta\":{\"type\":\"text_delta\",\ndata: \"text\":\"The tool_use and function_call fields are optional.\"}}\n\n",
         "/v1/sse-bare-cr" => "data: {\"stop_reason\":\rdata: \"tool_use\"}\r\r",
+        "/v1/sse-multiline-secret" => "data: {\"password\":\ndata: \"SECRET_MULTILINE\"}\n\n",
+        "/v1/sse-multiline-secret-crlf" => "data: {\"password\":\r\ndata: \"SECRET_MULTILINE\"}\r\n\r\n",
+        "/v1/sse-multiline-secret-cr" => "data: {\"password\":\rdata: \"SECRET_MULTILINE\"}\r\r",
+        "/v1/sse-multiline-secret-eof" => "data: {\"password\":\ndata: \"SECRET_MULTILINE\"}\n",
+        "/v1/sse-multiline-harmless" => "data: {\"message\":\ndata: \"hello world\"}\n\n",
         _ => return .None,
     }
     .Some(tell(fd, "$STREAM_HEAD\r\n${chunk(body)}0\r\n\r\n"))

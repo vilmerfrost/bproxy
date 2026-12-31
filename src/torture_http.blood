@@ -1091,12 +1091,90 @@ priv fn check_record_field_type_parity(l: Lab) needs { std.sys.Fs, std.sys.Proce
     same_count("valid mcp strict replay exit", rep_mcp.code(), 0)?
 }
 
+priv fn check_multiline_sse_redaction(l: Lab, u: Upstream)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw }
+{
+    let log = l.path("sse_secret.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone(), "--log-requests", "--max-loops", "0"])?
+    let port = p.port
+    let live = try {
+        let req_secret = "{\n  \"password\":\n  \"SECRET_REQ_BODY\"\n}"
+        let r1 = fetch(port, "POST", "/v1/sse-multiline-secret", "", req_secret)?
+        let r2 = fetch(port, "POST", "/v1/sse-multiline-secret-crlf", "", "{\"k\":2}")?
+        let r3 = fetch(port, "POST", "/v1/sse-multiline-secret-cr", "", "{\"k\":3}")?
+        let r4 = fetch(port, "POST", "/v1/sse-multiline-secret-eof", "", "{\"k\":4}")?
+        let r5 = fetch(port, "POST", "/v1/json-multiline-secret", "", "{\"k\":5}")?
+        let r6 = fetch(port, "POST", "/v1/sse-multiline-harmless", "", "{\"k\":6}")?
+        [r1, r2, r3, r4, r5, r6]
+    }
+    let ended = Running.stop(move p)?
+    let live = live?
+    need(ended.code() == 0, "multiline-secret live proxy exited ${ended.code()}: ${ended.err}")?
+    // Real wire traffic must reach the client untouched.
+    for i in 0..5u64 {
+        same_count("multiline secret live #$i status", live[i].status, 200)?
+        need(live[i].text().contains("SECRET_MULTILINE"), "live client #$i did not get wire bytes")?
+    }
+    same_count("multiline harmless live status", live[5].status, 200)?
+    need(live[5].text().contains("hello world"), "live client harmless bytes altered")?
+
+    let recs = wait_records(log, 6)?
+    let disk = read_file(log)?
+    need(!disk.contains("SECRET_MULTILINE") && !disk.contains("SECRET_API_KEY") && !disk.contains("SECRET_REQ_BODY"), "multiline secret leaked to disk log!")?
+    for i in 0..5u64 {
+        need(recs[i].redacted, "record #$i expected redacted=true")?
+        need((recs[i].body ?? "").contains(MARK), "record #$i body missing [REDACTED]")?
+    }
+    need(!recs[5].redacted && (recs[5].body ?? "").contains("hello world"), "harmless multiline SSE control was falsely redacted")?
+    need((recs[0].request ?? "").contains(MARK) && !(recs[0].request ?? "").contains("SECRET_REQ_BODY"), "multiline request secret not redacted")?
+
+    // Verify stats and inspect --record 1 report redacted=true and zero secret bytes.
+    let st = decode_stats(l, log)?
+    same("multiline secret stats", "${st.calls} ${st.redacted} ${st.bad_lines}", "6 5 0")?
+    let insp = l.run(["inspect", log.clone(), "--record", "1", "--json"], "", [])?
+    same_count("multiline secret inspect exit", insp.code(), 0)?
+    need(!insp.out.contains("SECRET_MULTILINE") && !insp.out.contains("SECRET_REQ_BODY") && insp.out.contains("\"redacted\":true") && insp.out.contains(MARK), "inspect output leaked or missed redaction: ${insp.out}")?
+
+    // Verify --replay and --strict-replay both serve scrubbed SSE with 0 secret bytes and exit 0.
+    for strict in [false, true] {
+        let rep_log = l.path("sse_secret_rep_$strict.jsonl")
+        let args: Vec<str> = if strict {
+            ["--replay", log.clone(), "--strict-replay", "--log", rep_log.clone(), "--max-loops", "0"]
+        } else {
+            ["--replay", log.clone(), "--log", rep_log.clone(), "--max-loops", "0"]
+        }
+        let rp = l.serve(args)?
+        let rport = rp.port
+        let replayed = try {
+            let a1 = fetch(rport, "POST", "/v1/sse-multiline-secret", "", "{\n  \"password\":\n  \"SECRET_REQ_BODY\"\n}")?
+            let a2 = fetch(rport, "POST", "/v1/sse-multiline-secret-crlf", "", "{\"k\":2}")?
+            let a3 = fetch(rport, "POST", "/v1/sse-multiline-secret-cr", "", "{\"k\":3}")?
+            let a4 = fetch(rport, "POST", "/v1/sse-multiline-secret-eof", "", "{\"k\":4}")?
+            let a5 = fetch(rport, "POST", "/v1/json-multiline-secret", "", "{\"k\":5}")?
+            let a6 = fetch(rport, "POST", "/v1/sse-multiline-harmless", "", "{\"k\":6}")?
+            [a1, a2, a3, a4, a5, a6]
+        }
+        let rend = Running.stop(move rp)?
+        let replayed = replayed?
+        need(rend.code() == 0, "multiline secret replay (strict=$strict) exited ${rend.code()}: ${rend.err}")?
+        for i in 0..5u64 {
+            same_count("replay #$i (strict=$strict) status", replayed[i].status, 200)?
+            need(!replayed[i].text().contains("SECRET_MULTILINE") && !replayed[i].text().contains("SECRET_API_KEY") && replayed[i].text().contains(MARK), "replay #$i leaked or missed [REDACTED]: ${replayed[i].text()}")?
+        }
+        need(replayed[5].text().contains("hello world"), "replay harmless control altered")?
+        let rdisk = read_file(rep_log)?
+        need(!rdisk.contains("SECRET_MULTILINE") && !rdisk.contains("SECRET_API_KEY") && !rdisk.contains("SECRET_REQ_BODY"), "replay log leaked multiline secret")?
+    }
+}
+
 pub fn check_multiline_sse_and_methods(l: Lab, u: Upstream) -> str
     needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw }
 {
     check_multiline_sse_case(l, u, "/v1/sse-multiline-tool", "tool_lf", true)?
     check_multiline_sse_case(l, u, "/v1/sse-multiline-crlf", "tool_crlf", true)?
-    check_multiline_sse_case(l, u, "/v1/sse-multiline-eof", "tool_eof", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-multiline-eof", "tool_eof", false)?
+    check_multiline_sse_case(l, u, "/v1/sse-eof-single-lf", "eof_single_lf", false)?
+    check_multiline_sse_case(l, u, "/v1/sse-terminated-tool", "terminated_tool", true)?
     check_multiline_sse_case(l, u, "/v1/sse-multiline-prose", "prose", false)?
     check_multiline_sse_case(l, u, "/v1/sse-bare-cr", "tool_cr", true)?
     check_multiline_sse_case(l, u, "/v1/sse-mixed-crlf-split", "tool_mixed_split", true)?
@@ -1105,9 +1183,10 @@ pub fn check_multiline_sse_and_methods(l: Lab, u: Upstream) -> str
     check_multiline_sse_case(l, u, "/v1/sse-1mib-crlf", "tool_1mib_crlf", true)?
     check_multiline_sse_case(l, u, "/v1/sse-1mib-plus1-lf", "tool_1mib_plus1_lf", false)?
     check_multiline_sse_case(l, u, "/v1/sse-1mib-plus1-crlf", "tool_1mib_plus1_crlf", false)?
+    check_multiline_sse_redaction(l, u)?
     check_strict_method_stats(l)?
     check_record_field_type_parity(l)?
-    "WHATWG SSE (LF/CRLF/CR/chunk-split/BOM/1 MiB parity) matches across live/--replay/--strict-replay and full Record JSONL validation is unified across stats/inspect/replay (HTTP+MCP)"
+    "WHATWG SSE (LF/CRLF/CR/chunk-split/BOM/EOF-discard/1 MiB parity + multiline SSE/JSON secret redaction) matches across live/--replay/--strict-replay and full Record JSONL validation is unified across stats/inspect/replay (HTTP+MCP)"
 }
 
 priv fn make_fifo(path: str) needs { std.sys.Process } fails { Flaw } {
@@ -1486,14 +1565,68 @@ priv fn check_paused_fifo_overload(l: Lab, u: Upstream)
     check_no_spill_files(l.root)?
 }
 
+priv fn check_paused_fifo_multiline_secret(l: Lab, u: Upstream)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    let fifo = l.path("secret_fifo.fifo")
+    let drained = l.path("secret_fifo.jsonl")
+    make_fifo(fifo)?
+    let reader_fd = std.sys.Fs.open(fifo, .ReadNonBlock) catch { e => fail flaw_io("cannot open secret fifo", e) }
+    defer std.sys.Fs.close_quiet(move reader_fd)
+
+    let resume = Atomic.new(false)
+    let stop_empty = Atomic.new(false)
+    let p = l.serve(["--upstream", u.url(), "--log", fifo.clone(), "--log-requests", "--max-loops", "0"])?
+    let port = p.port
+    let drain_res: Result<u64, Flaw> = .Ok(0)
+    let run_err: Option<Flaw> = .None
+    scope {
+        let drainer = fork { drain_fifo_to_file(reader_fd, drained, resume, stop_empty) }
+        let send_err: Option<Flaw> = try {
+            let r1 = fetch(port, "POST", "/v1/sse-multiline-secret", "", "{\n  \"password\":\n  \"SECRET_FIFO_REQ\"\n}")?
+            same_count("paused-fifo secret #1 status", r1.status, 200)?
+            need(r1.text().contains("SECRET_MULTILINE"), "paused-fifo client did not receive real wire bytes")?
+            let r2 = fetch(port, "POST", "/v1/sse-multiline-harmless", "", "{\"k\":2}")?
+            same_count("paused-fifo harmless #2 status", r2.status, 200)?
+            .None
+        } catch { e => .Some(e) }
+        resume.store(true, std.sync.Ordering.Release)
+        let stopped = try Running.stop(move p)
+        stop_empty.store(true, std.sync.Ordering.Release)
+        drain_res = std.tasks.Task.join_ok(move drainer)
+        if send_err is .Some(f) {
+            run_err = .Some(f)
+        } else {
+            match stopped {
+                .Ok(ended) => {
+                    if ended.code() != 0 { run_err = .Some(Flaw { why: "paused-fifo secret proxy exited ${ended.code()}: ${ended.err}" }) }
+                },
+                .Err(f) => { run_err = .Some(f) },
+            }
+        }
+    }
+    if run_err is .Some(f) { fail f }
+    let _ = drain_res?
+
+    let disk = read_file(drained)?
+    need(!disk.contains("SECRET_MULTILINE") && !disk.contains("SECRET_FIFO_REQ"), "paused-FIFO drained log leaked multiline secret!")?
+    let recs: Vec<Record> = []
+    try { read_log(drained) { r => recs.push(r.clone()) }? } catch { Trouble { why, .. } => fail Flaw { why } }
+    same_count("paused-fifo secret record count", recs.len(), 2)?
+    need(recs[0].redacted && (recs[0].body ?? "").contains(MARK) && (recs[0].request ?? "").contains(MARK), "paused-fifo secret record missing redacted=true or [REDACTED]")?
+    need(!recs[1].redacted && (recs[1].body ?? "").contains("hello world"), "paused-fifo harmless control was falsely redacted")?
+    check_no_spill_files(l.root)?
+}
+
 pub fn check_fifo_spool_and_conflicts(l: Lab, u: Upstream) -> str
     needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
 {
     check_cli_target_conflicts(l)?
     check_mcp_replay_closed_fifo(l)?
+    check_paused_fifo_multiline_secret(l, u)?
     check_paused_fifo_strict_fifo_order(l, u)?
     check_64_workers_regular_file(l, u)?
     check_64_workers_fifo_stall(l, u)?
     check_paused_fifo_overload(l, u)?
-    "strict-FIFO 16 MiB+4,096 paused-FIFO ordering (0 out-of-order), 68,016/68,016 lossless overload, 64-worker 0-503 stall, MCP replay closed-FIFO EPIPE exit 1, and BPROXY_OFF=1 conflict exit 2"
+    "strict-FIFO 16 MiB+4,096 paused-FIFO ordering (0 out-of-order), paused-FIFO multiline SSE secret redaction, 68,016/68,016 lossless overload, 64-worker 0-503 stall, MCP replay closed-FIFO EPIPE exit 1, and BPROXY_OFF=1 conflict exit 2"
 }
