@@ -519,6 +519,9 @@ pub fn check_refusals(l: Lab) -> str needs { std.sys.Net, std.os.Libc, std.sys.P
         let r = l.run(args, "", [])?
         need(r.code() == 0 && r.err.is_empty() && r.out.starts_with("Use this instead of unmonitored HTTP/MCP calls")
             && r.out.contains("bproxy $name") && r.out.contains("BPROXY_OFF=1") && r.out.contains("Exit codes:"), "$name --help ended with ${r.code()}")?
+        if name.is_empty() || name == "torture-check" {
+            need(r.out.contains("(${NAMES.len()} checks)"), "$name --help missing (${NAMES.len()} checks)")?
+        }
     }
     same("--version", l.run(["--version"], "", [])?.out, "bproxy $VERSION\n")?
     // Nobody listens here: the port was just given back.
@@ -989,27 +992,42 @@ priv fn check_strict_method_stats(l: Lab) needs { std.sys.Fs, std.sys.Process, s
     for (name, line) in [
         ("space_method", "{\"kind\":\"http\",\"method\":\" \",\"status\":200}\n"),
         ("two_word_method", "{\"kind\":\"http\",\"method\":\"GET POST\",\"status\":200}\n"),
+        ("status0_no_error", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":0,\"body_omitted\":\"x\"}\n"),
+        ("missing_status", "{\"kind\":\"http\",\"method\":\"GET\",\"error\":\"upstream_timeout\"}\n"),
+        ("null_status", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":null,\"error\":\"upstream_timeout\"}\n"),
     ] {
         let path = l.path("$name.jsonl")
         try { std.sys.Fs.write_atomic(path, line)? } catch { e => fail flaw_io("cannot write $name.jsonl", e) }
         let s = decode_stats(l, path)?
         same("$name stats", "${s.calls} ${s.errors} ${s.bad_lines}", "0 0 1")?
+        let insp = l.run(["inspect", path.clone(), "--json"], "", [])?
+        same_count("$name inspect exit", insp.code(), 0)?
+        same("$name inspect", insp.out.trim(), "[]")?
+        for strict in [false, true] {
+            let args: Vec<str> = if strict { ["http", "--listen", "127.0.0.1:0", "--replay", path.clone(), "--strict-replay"] } else { ["http", "--listen", "127.0.0.1:0", "--replay", path.clone()] }
+            let rep = l.run(args, "", [])?
+            same_count("$name replay (strict=$strict) rejected", rep.code(), 1)?
+        }
     }
 
     let bad_batch = l.path("bad_methods.jsonl")
-    let bad_lines = "{\"kind\":\"http\",\"method\":\" \",\"status\":200}\n{\"kind\":\"http\",\"method\":\"\\t\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET POST\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET\\r\\n\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GÉT\",\"status\":200}\n{\"kind\":\"http\",\"method\":\" \",\"status\":400,\"error\":\"bad_request\"}\n{\"kind\":\"http\",\"method\":\"\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":99}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":600}\n"
+    let bad_lines = "{\"kind\":\"http\",\"method\":\" \",\"status\":200}\n{\"kind\":\"http\",\"method\":\"\\t\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET POST\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET\\r\\n\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GÉT\",\"status\":200}\n{\"kind\":\"http\",\"method\":\" \",\"status\":400,\"error\":\"bad_request\"}\n{\"kind\":\"http\",\"method\":\"\",\"status\":200}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":99}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":600}\n{\"kind\":\"http\",\"method\":\"GET\",\"status\":0,\"body_omitted\":\"x\"}\n{\"kind\":\"http\",\"method\":\"GET\",\"error\":\"upstream_timeout\"}\n"
     try { std.sys.Fs.write_atomic(bad_batch, bad_lines)? } catch { e => fail flaw_io("cannot write bad_methods.jsonl", e) }
     let sb = decode_stats(l, bad_batch)?
-    same("bad methods batch stats", "${sb.calls} ${sb.errors} ${sb.bad_lines}", "0 0 9")?
+    same("bad methods batch stats", "${sb.calls} ${sb.errors} ${sb.bad_lines}", "0 0 11")?
 
     let refusals = l.path("empty_refusals.jsonl")
     let rows = std.bytes.Bytes.new()
     rows.push_bytes(record_line(web_record(Exchange { status: 400, error: "bad_request", local: true, skip_key: true }, false)).view_of())
     rows.push_bytes(record_line(web_record(Exchange { status: 431, error: "head_too_large", local: true, skip_key: true }, false)).view_of())
     rows.push_bytes(record_line(web_record(Exchange { status: 503, error: "too_many_connections", local: true, skip_key: true }, false)).view_of())
+    rows.push_bytes(record_line(web_record(Exchange { method: "GET", target: "/drop", status: 0, error: "client_gone", omitted: "no answer came", local: true }, false)).view_of())
     try { std.sys.Fs.write_atomic(refusals, rows.view_of())? } catch { e => fail flaw_io("cannot write empty_refusals.jsonl", e) }
     let sr = decode_stats(l, refusals)?
-    same("empty-method refusals stats", "${sr.calls} ${sr.errors} ${sr.status_4xx} ${sr.status_5xx} ${sr.bad_lines}", "3 3 2 1 0")?
+    same("valid refusals and status-0 error stats", "${sr.calls} ${sr.errors} ${sr.status_4xx} ${sr.status_5xx} ${sr.bad_lines}", "4 4 2 1 0")?
+    let insp_ok = l.run(["inspect", refusals.clone(), "--json"], "", [])?
+    let ok_rows = std.json.decode_bytes<Vec<Line>>(insp_ok.out) catch { _ => fail Flaw { why: "valid refusals inspect is no JSON" } }
+    same_count("valid refusals inspect count", ok_rows.len(), 4)?
 }
 
 pub fn check_multiline_sse_and_methods(l: Lab, u: Upstream) -> str
@@ -1019,6 +1037,13 @@ pub fn check_multiline_sse_and_methods(l: Lab, u: Upstream) -> str
     check_multiline_sse_case(l, u, "/v1/sse-multiline-crlf", "tool_crlf", true)?
     check_multiline_sse_case(l, u, "/v1/sse-multiline-eof", "tool_eof", true)?
     check_multiline_sse_case(l, u, "/v1/sse-multiline-prose", "prose", false)?
+    check_multiline_sse_case(l, u, "/v1/sse-bare-cr", "tool_cr", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-mixed-crlf-split", "tool_mixed_split", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-utf8-bom", "tool_bom", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-1mib-lf", "tool_1mib_lf", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-1mib-crlf", "tool_1mib_crlf", true)?
+    check_multiline_sse_case(l, u, "/v1/sse-1mib-plus1-lf", "tool_1mib_plus1_lf", false)?
+    check_multiline_sse_case(l, u, "/v1/sse-1mib-plus1-crlf", "tool_1mib_plus1_crlf", false)?
     check_strict_method_stats(l)?
-    "multiline SSE tool detection works across live/--replay/--strict-replay (LF, CRLF, comments, EOF, prose control) and stats enforces RFC 9110 HTTP method tokens"
+    "WHATWG SSE (LF/CRLF/CR/chunk-split/BOM/1 MiB parity) matches across live/--replay/--strict-replay and HTTP JSONL validation is unified across stats/inspect/replay"
 }

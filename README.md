@@ -103,7 +103,7 @@ bproxy inspect calls.jsonl --tool read_file --loops-only --json
 bproxy inspect calls.jsonl --record 12 --json
 ```
 
-`stats` and summary `inspect` skip bodies and headers. Lines that are not valid JSON or lack core record fields (such as a valid RFC 9110 HTTP method token and status `100`–`599`, a valid empty-method `4xx`/`5xx` local refusal with an error code, a valid status `0` transport error, or a valid MCP `from` and method/tool/error) increment `bad_lines` without inflating `calls` or `errors`. `stats` reports `cache_write_tokens` and shows nonzero writes
+`stats`, `inspect`, and replay cassette loading share the same record validator. `stats` and summary `inspect` skip bodies and headers. Lines that are not valid JSON or lack core record fields (such as a valid RFC 9110 HTTP method token and explicit integer status `100`–`599`, a valid empty-method `4xx`/`5xx` local refusal with an error code, an explicit integer status `0` transport error with a non-empty `error`, or a valid MCP `from` and method/tool/error) increment `bad_lines` without inflating `calls` or `errors` and are rejected by cassette loading. `stats` reports `cache_write_tokens` and shows nonzero writes
 in text. Some providers include cached tokens in input. The provider total remains authoritative. JSON includes
 `status_4xx`, `status_5xx` and `error_counts` by HTTP status or error code, with local breaker refusals under `loop_detected`, and `models` with calls and
 total tokens per named model. Text output prints `4xx`/`5xx` totals and sorted `errors by code:` when errors occurred. Calls include replays and all local refusals (`400`, `413`, `431`, `501`, `502`, `503`, `504`, `508`). Token totals exclude replays and loop trips. The first eight error
@@ -260,7 +260,7 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 29. Three bursts of 64 clients on 64 places, without a 503
 30. Local rejections (`413`, chunked `413`, `508`, `504`, concurrent mixed `200`/`413`) logged, redacted and counted in `stats`
 31. Replay circuit breaker enforcement (`--replay` and `--strict-replay`, `--max-loops 1` and `6`, HTTP and MCP) and incomplete JSONL `bad_lines` validation in `stats`
-32. Multiline SSE `data:` event joining across live, `--replay` and `--strict-replay` (LF, CRLF, comments, EOF, prose control) and strict RFC 9110 HTTP method validation in `stats`
+32. WHATWG SSE `data:` stream parsing (LF, CRLF, bare CR, chunk-split CRLF, leading UTF-8 BOM, comments, EOF, prose control, and exact 1 MiB / 1 MiB+1 boundary parity) across live, `--replay` and `--strict-replay`, plus unified HTTP JSONL record validation across `stats`, `inspect`, and replay
 
 ## Local telemetry
 

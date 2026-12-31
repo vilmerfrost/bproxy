@@ -5,21 +5,41 @@ namespace bproxy
 /// A log line longer than this is no record of ours.
 const MAX_LINE: u64 = 268_435_456
 
-priv fn valid_record(r: Record) -> bool {
-    if r.kind == "http" {
-        if !r.method.is_empty() && !is_http_token(r.method) { return false }
-        let has_error = !r.error.trim().is_empty()
-        if r.status >= 100 && r.status <= 599 {
-            return !r.method.is_empty() || (r.status >= 400 && has_error)
+/// Whether a JSON object on `line` explicitly defines `key` as an unsigned integer (never defaulted or null).
+priv fn has_int_field(line: [u8], key: str) -> bool {
+    try {
+        let from = std.json.skip_ws(line, 0)
+        if from >= line.len() || line[from] != '{' { return false }
+        let c = std.json.Cursor.new(line[from..])
+        let found = false
+        while c.next_field()? is .Some(f) {
+            if std.json.key_eq(f.key_raw, key) {
+                let raw = f.value.raw()?
+                if number_in(raw).is_none() { return false }
+                let _ = f.value.as_u64()?
+                found = true
+            }
         }
-        return r.status == 0 && !r.method.is_empty() && (has_error || !r.body_omitted.is_empty())
+        found
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Single shared record validator used by `stats`, `inspect`, and `Cassette.load`.
+fn valid_log_record(line: [u8], kind: str, method: str, status: u64, error: str, from: str, tool: str, loop_tripped: bool) -> bool {
+    if kind == "http" {
+        if !method.is_empty() && !is_http_token(method) { return false }
+        let has_error = !error.trim().is_empty()
+        if status >= 100 && status <= 599 {
+            return !method.is_empty() || (status >= 400 && has_error)
+        }
+        return status == 0 && !method.is_empty() && has_error && has_int_field(line, "status")
     }
-    if r.kind == "mcp" {
-        if r.from == "exchange" {
-            return !r.method.is_empty() || !r.tool.is_empty() || !r.error.is_empty() || r.loop_tripped
+    if kind == "mcp" {
+        if from == "exchange" {
+            return !method.is_empty() || !tool.is_empty() || !error.is_empty() || loop_tripped
         }
-        if r.from == "client" || r.from == "server" {
-            return !r.method.is_empty() || !r.error.is_empty()
+        if from == "client" || from == "server" {
+            return !method.is_empty() || !error.is_empty()
         }
         return false
     }
@@ -30,7 +50,7 @@ priv fn valid_record(r: Record) -> bool {
 pub fn read_log(path: str, each: (Record) -> ()) -> u64 needs { std.sys.Fs } fails { Trouble } {
     read_lines(path) { line =>
         match try std.json.decode_bytes<Record>(line) {
-            .Ok(r) if valid_record(r) => { each(r); Row.Next },
+            .Ok(r) if valid_log_record(line, r.kind, r.method, r.status, r.error, r.from, r.tool, r.loop_tripped) => { each(r); Row.Next },
             .Ok(_) | .Err(_) => Row.Bad,
         }
     }?

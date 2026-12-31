@@ -900,3 +900,132 @@ test "strict RFC 9110 HTTP method and status validation in stats and cassette lo
         assert sr.calls == 3 && sr.http_calls == 3 && sr.errors == 3 && sr.status_4xx == 2 && sr.status_5xx == 1 && sr.bad_lines == 0
     }
 }
+
+test "WHATWG SSE bare CR, mixed endings, leading UTF-8 BOM, and 1 MiB live/replay parity" {
+    // 1. Bare CR and mixed CR/LF/CRLF cases (including exact Astra repro).
+    let cr_cases = [
+        "data: {\"stop_reason\":\rdata: \"tool_use\"}\r\r",
+        "data: {\"stop_reason\":\rdata: \"tool_use\"}\r",
+        "data: {\"stop_reason\":\r\ndata: \"tool_use\"}\r\n\n",
+        "data: {\"stop_reason\":\ndata: \"tool_use\"}\n\r",
+        "data: {\"stop_reason\":\rdata: \"tool_use\"}\r\r\n",
+        "event: message\r:keepalive\rdata: {\"stop_reason\":\r\ndata: \"tool_use\"}\r\r",
+    ]
+    for sse in cr_cases {
+        assert body_asks_for_tool(sse, true)
+        let r = Reader.new(true, 4096)
+        r.feed(sse, 10)
+        r.end(20)
+        assert r.tool
+        // Byte-by-byte feeding splits every \r\n pair across chunks.
+        let r1 = Reader.new(true, 4096)
+        for i in 0..sse.len() { r1.feed(sse[i..i + 1], 10 + i) }
+        r1.end(1000)
+        assert r1.tool
+    }
+
+    // 2. Leading UTF-8 BOM (\xEF\xBB\xBF) stripped once (whole and 1-byte-at-a-time).
+    let bom_sse = std.bytes.Bytes.new()
+    bom_sse.push_byte(0xEF)
+    bom_sse.push_byte(0xBB)
+    bom_sse.push_byte(0xBF)
+    bom_sse.push_str("data: {\"stop_reason\":\ndata: \"tool_use\"}\n\n")
+    let bv = bom_sse.view_of()
+    assert body_asks_for_tool(bv, true)
+    let rb = Reader.new(true, 4096)
+    rb.feed(bv, 1)
+    rb.end(2)
+    assert rb.tool
+    let rb1 = Reader.new(true, 4096)
+    for i in 0..bv.len() { rb1.feed(bv[i..i + 1], 1 + i) }
+    rb1.end(999)
+    assert rb1.tool
+
+    // Double leading BOM strips only the first BOM, so the second BOM stays part of the first line's field name.
+    let double_bom = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        double_bom.push_byte(0xEF)
+        double_bom.push_byte(0xBB)
+        double_bom.push_byte(0xBF)
+    }
+    double_bom.push_str("data: {\"stop_reason\":\"tool_use\"}\n\n")
+    assert !body_asks_for_tool(double_bom.view_of(), true)
+
+    // False-start BOM bytes (\xEF\xBB followed by non-0xBF) do not lose subsequent lines.
+    let fake_bom = std.bytes.Bytes.new()
+    fake_bom.push_byte(0xEF)
+    fake_bom.push_byte(0xBB)
+    fake_bom.push_str("\ndata: {\"stop_reason\":\"tool_use\"}\n\n")
+    assert body_asks_for_tool(fake_bom.view_of(), true)
+    let rf1 = Reader.new(true, 4096)
+    for i in 0..fake_bom.len() { rf1.feed(fake_bom.view_range(i, i + 1), 1 + i) }
+    rf1.end(999)
+    assert rf1.tool
+
+    // 3. Exact 1 MiB (1_048_576) vs 1 MiB+1 (1_048_577) parity for LF and CRLF across live Reader and replay body_asks_for_tool.
+    for (line_len, ending, expect_tool) in [
+        (MAX_EVENT, "\n", true),
+        (MAX_EVENT, "\r\n", true),
+        (MAX_EVENT, "\r", true),
+        (MAX_EVENT + 1, "\n", false),
+        (MAX_EVENT + 1, "\r\n", false),
+        (MAX_EVENT + 1, "\r", false),
+    ] {
+        let buf = std.bytes.Bytes.with_capacity(line_len + ending.len() * 2)
+        buf.push_str("data: {\"stop_reason\":\"tool_use\"}")
+        while buf.len() < line_len { buf.push_byte(' ') }
+        buf.push_str(ending)
+        buf.push_str(ending)
+        let d = buf.view_of()
+        assert body_asks_for_tool(d, true) == expect_tool
+        let rl = Reader.new(true, 0)
+        rl.feed(d[0..500_000], 1)
+        rl.feed(d[500_000..line_len + 1], 2)
+        rl.feed(d[line_len + 1..], 3)
+        rl.end(4)
+        assert rl.tool == expect_tool
+    }
+}
+
+test "unified HTTP JSONL record validation across stats, inspect, and Cassette.load" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-val")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Both exact Astra repros + non-integer/null status edge cases must be rejected everywhere.
+        for (name, line) in [
+            ("status0_omitted_only", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":0,\"body_omitted\":\"x\"}\n"),
+            ("missing_status_with_error", "{\"kind\":\"http\",\"method\":\"GET\",\"error\":\"upstream_timeout\"}\n"),
+            ("null_status_with_error", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":null,\"error\":\"upstream_timeout\"}\n"),
+            ("float_status_zero", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":0.0,\"error\":\"upstream_timeout\"}\n"),
+            ("string_status_zero", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":\"0\",\"error\":\"upstream_timeout\"}\n"),
+            ("negative_status", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":-1,\"error\":\"upstream_timeout\"}\n"),
+            ("float_status_200", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200.0}\n"),
+        ] {
+            let p = tmp.join("$name.jsonl")?
+            std.sys.Fs.write_atomic(p, line)?
+            let s = stats_of(p)?
+            assert s.calls == 0 && s.errors == 0 && s.bad_lines == 1
+            let rows = inspect(p, 20, Filter {})?
+            assert rows.is_empty()
+            assert (try Cassette.load(p, "http", false)).is_err()
+            assert (try Cassette.load(p, "http", true)).is_err()
+        }
+
+        // Genuine status: 0 WITH explicit integer status and non-empty error is accepted everywhere.
+        let valid_zero = tmp.join("valid_zero.jsonl")?
+        std.sys.Fs.write_atomic(valid_zero, "{\"kind\":\"http\",\"method\":\"GET\",\"target\":\"/drop\",\"status\":0,\"error\":\"client_gone\",\"key\":\"k1\",\"body_omitted\":\"no answer came\"}\n")?
+        let sz = stats_of(valid_zero)?
+        assert sz.calls == 1 && sz.http_calls == 1 && sz.errors == 1 && sz.bad_lines == 0
+        let iz = inspect(valid_zero, 20, Filter {})?
+        assert iz.len() == 1 && iz[0].status == 0 && iz[0].error == "client_gone"
+        let cz = Cassette.load(valid_zero, "http", true)?
+        assert cz.takes.len() == 1 && cz.takes[0].status == 0
+    }
+}
+
+test "top-level and torture-check help texts match the exact torture check count" {
+    let want = "(${NAMES.len()} checks)"
+    assert HELP.contains(want)
+    assert HELP_TORTURE.contains(want)
+}

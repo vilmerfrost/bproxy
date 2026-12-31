@@ -171,7 +171,10 @@ test "a strict cassette counts occurrences, names what is missing and what is le
         let text = std.bytes.Bytes.new()
         for (target, status, body, omitted) in [("/a", 200u64, "one", ""), ("/a", 200u64, "two", ""), ("/cut", 200u64, "", "the answer was cut off"),
             ("/none", 204u64, "", ""), ("/down", 0u64, "", "no answer came"), ("/left?q=private", 200u64, "x", "")] {
-            let x = Exchange { method: "GET", target: target.clone(), status, omitted: omitted.clone(), kept: std.bytes.Bytes.from_vec(std.bytes.of_str(body)), res_bytes: body.len() }
+            let x = Exchange {
+                method: "GET", target: target.clone(), status, error: if status == 0 { "client_gone" } else { "" },
+                omitted: omitted.clone(), kept: std.bytes.Bytes.from_vec(std.bytes.of_str(body)), res_bytes: body.len(),
+            }
             text.push_bytes(record_line(web_record(move x, false)).view_of())
         }
         std.sys.Fs.write_atomic(path, text.view_of())?

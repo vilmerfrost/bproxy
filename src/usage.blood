@@ -42,7 +42,7 @@ priv fn line_is_data_prefix(prefix: [u8], rest: [u8]) -> bool {
     true
 }
 
-/// Parses one complete SSE line (trailing `\r` already stripped).
+/// Parses one complete SSE line (line ending already stripped).
 /// Returns `true` when the line is blank and terminates the current event.
 priv fn sse_line(line: [u8], mut data: SseData) -> bool {
     if line.is_empty() { return true }
@@ -93,6 +93,8 @@ pub fn Tokens.read(mut t: Tokens, usage: std.json.Cursor) fails { std.json.Bad }
     }
 }
 
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF]
+
 pub struct Reader {
     pub events: bool,
     pub tokens: Tokens = Tokens {},
@@ -108,11 +110,39 @@ pub struct Reader {
     pub bytes: u64 = 0,
     priv line: std.bytes.Bytes,
     priv skipping: bool = false,
+    priv pending_cr: bool = false,
+    priv bom_pos: u8 = 0,
     priv data: SseData,
 }
 
 pub fn Reader.new(events: bool, cap: u64) -> Reader {
     Reader { events, cap, kept: std.bytes.Bytes.new(), line: std.bytes.Bytes.new(), data: SseData.new() }
+}
+
+priv fn Reader.feed_sse_bytes(mut r: Reader, d: [u8], now_ns: u64) {
+    let at: u64 = 0
+    while at < d.len() {
+        if r.pending_cr {
+            r.pending_cr = false
+            if d[at] == '\n' {
+                at += 1
+                continue
+            }
+        }
+        let sep = std.bytes.find_byte2(d, at, d.len(), '\r', '\n')
+        if !r.skipping {
+            if r.line.len() + (sep - at) > MAX_EVENT {
+                if line_is_data_prefix(r.line.view_of(), d[at..sep]) { r.data.mark_over() }
+                r.skipping = true
+                r.line = std.bytes.Bytes.new()
+            } else { r.line.push_bytes(d[at..sep]) }
+        }
+        if sep == d.len() { break }
+        if d[sep] == '\r' { r.pending_cr = true }
+        at = sep + 1
+        if r.skipping { r.skipping = false } else { r.end_line(now_ns) }
+        r.line.clear()
+    }
 }
 
 /// Takes the next piece of the content, which arrived at `now_ns`.
@@ -127,20 +157,17 @@ pub fn Reader.feed(mut r: Reader, d: [u8], now_ns: u64) {
         return
     }
     let at: u64 = 0
-    while at < d.len() {
-        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
-        if !r.skipping {
-            if r.line.len() + nl - at > MAX_EVENT {
-                if line_is_data_prefix(r.line.view_of(), d[at..nl]) { r.data.mark_over() }
-                r.skipping = true
-                r.line = std.bytes.Bytes.new()
-            } else { r.line.push_bytes(d[at..nl]) }
+    while r.bom_pos < 3 && at < d.len() {
+        if d[at] == UTF8_BOM[r.bom_pos.to_u64()] {
+            r.bom_pos += 1
+            at += 1
+        } else {
+            let matched = r.bom_pos.to_u64()
+            r.bom_pos = 3
+            if matched > 0 { r.feed_sse_bytes(UTF8_BOM[0..matched], now_ns) }
         }
-        if nl == d.len() { break }
-        at = nl + 1
-        if r.skipping { r.skipping = false } else { r.end_line(now_ns) }
-        r.line.clear()
     }
+    if at < d.len() { r.feed_sse_bytes(d[at..], now_ns) }
 }
 
 priv fn Reader.flush_event(mut r: Reader, now_ns: u64) {
@@ -166,9 +193,7 @@ priv fn Reader.flush_event(mut r: Reader, now_ns: u64) {
 
 priv fn Reader.end_line(mut r: Reader, now_ns: u64) {
     let line = std.mem.replace(mut r.line, std.bytes.Bytes.new())
-    let raw = line.view_of()
-    let stop = if !raw.is_empty() && raw[raw.len() - 1] == '\r' { raw.len() - 1 } else { raw.len() }
-    let flush = sse_line(raw[0..stop], mut r.data)
+    let flush = sse_line(line.view_of(), mut r.data)
     r.line = move line
     if flush { r.flush_event(now_ns) }
 }
@@ -359,27 +384,21 @@ priv fn json_asks_for_tool(d: [u8]) -> bool {
 pub fn body_asks_for_tool(d: [u8], events: bool) -> bool {
     if !events { return json_asks_for_tool(d) }
     if !may_mention_tool(d) { return false }
-    let data = SseData.new()
-    let at: u64 = 0
-    while at < d.len() {
-        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
-        let stop = if nl > at && d[nl - 1] == '\r' { nl - 1 } else { nl }
-        if sse_line(d[at..stop], mut data) {
-            let ready = data.has && !data.over
-            data.has = false
-            data.over = false
-            if ready && json_asks_for_tool(data.buf.view_of()) { return true }
-            data.buf.clear()
-        }
-        if nl == d.len() { break }
-        at = nl + 1
-    }
-    data.has && !data.over && json_asks_for_tool(data.buf.view_of())
+    let r = Reader.new(true, 0)
+    r.feed(d, 1)
+    r.end(1)
+    r.tool
 }
 
 /// The body is over. A whole answer is read now, if it was small enough to keep.
 pub fn Reader.end(mut r: Reader, now_ns: u64) {
     if r.events {
+        if r.bom_pos > 0 && r.bom_pos < 3 {
+            let matched = r.bom_pos.to_u64()
+            r.bom_pos = 3
+            r.feed_sse_bytes(UTF8_BOM[0..matched], now_ns)
+        }
+        r.pending_cr = false
         if !r.skipping && !r.line.is_empty() { r.end_line(now_ns) }
         r.line.clear()
         r.skipping = false

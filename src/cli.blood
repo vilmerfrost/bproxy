@@ -9,7 +9,7 @@ const HELP: str = "bproxy 1.2.0: flight recorder, circuit breaker and quota read
   bproxy stats LOG [--json]                      latency, tokens, errors and loops of a log
   bproxy inspect LOG [--limit N] [--errors-only] [--tool NAME] [--loops-only] [--record N] [--json]
   bproxy doctor [--json]                         what this machine offers
-  bproxy torture-check [--all] [--only N] [--json]
+  bproxy torture-check [--all] [--only N] [--json]  real-socket and process torture suite (32 checks)
 
   bproxy COMMAND --help shows the options.
 "
@@ -48,7 +48,7 @@ const HELP_MCP: str = "bproxy mcp [options] -- COMMAND [ARGS...]
 const HELP_STATS: str = "bproxy stats LOG [--json]\n"
 const HELP_INSPECT: str = "bproxy inspect LOG [--limit N] [--errors-only] [--tool NAME] [--loops-only] [--record N] [--json]\n\n  --limit N        the last N records (default 20)\n  --errors-only    failed calls and tripped loops only\n  --loops-only     breaker refusals only\n  --tool NAME      exact tool name\n  --record N       one numbered record with headers and 4096-byte redacted previews\n"
 const HELP_DOCTOR: str = "bproxy doctor [--json]\n"
-const HELP_TORTURE: str = "bproxy torture-check [--all] [--only N] [--json]\n\nRuns this program against real sockets and processes on this machine.\n"
+const HELP_TORTURE: str = "bproxy torture-check [--all] [--only N] [--json]\n\nRuns the torture suite (32 checks) against real sockets and processes on this machine.\n"
 
 priv fn example(command: str) -> str {
     match command {

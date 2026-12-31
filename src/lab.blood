@@ -259,12 +259,53 @@ priv fn json_answer(fd: std.os.Fd, status: str, extra: str, body: str) -> bool n
 /// A response with secrets in every place where one can hide.
 pub const LEAKY: str = "{\"id\":\"msg_2\",\"model\":\"claude-sample-1\",\"content\":[{\"type\":\"text\",\"text\":\"use ghp_responseSECRETaaaaaaaaaaaaaaaaaaaa1 now\\nsk-ant-api03-responseSECRETbbbbbbbbbbbb\"}],\"api_key\":\"plainresponseSECRETcccc\",\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}"
 
+priv fn send_chunked_bytes(fd: std.os.Fd, payload: [u8]) -> bool needs { std.sys.Net } {
+    let head = std.bytes.Bytes.new()
+    head.push_str("$STREAM_HEAD\r\n")
+    head.push_hex(payload.len(), 1, .Lower)
+    head.push_str("\r\n")
+    (try std.sys.Net.send(fd, head.view_of())).is_ok()
+        && (try std.sys.Net.send(fd, payload)).is_ok()
+        && tell(fd, "\r\n0\r\n\r\n")
+}
+
+priv fn padded_sse_tool(line_len: u64, ending: str) -> std.bytes.Bytes {
+    let prefix: [u8] = "data: {\"stop_reason\":\"tool_use\"}"
+    let out = std.bytes.Bytes.with_capacity(line_len + ending.len() * 2)
+    out.push_bytes(prefix)
+    while out.len() < line_len { out.push_byte(' ') }
+    out.push_str(ending)
+    out.push_str(ending)
+    out
+}
+
 priv fn play_sse_multiline(fd: std.os.Fd, path: str) -> Option<bool> needs { std.sys.Net } {
+    if path == "/v1/sse-utf8-bom" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("$STREAM_HEAD\r\n1\r\n")
+        out.push_byte(0xEF)
+        out.push_str("\r\n2\r\n")
+        out.push_byte(0xBB)
+        out.push_byte(0xBF)
+        out.push_str("\r\n${chunk("data: {\"stop_reason\":\ndata: \"tool_use\"}\n\n")}0\r\n\r\n")
+        return .Some((try std.sys.Net.send(fd, out.view_of())).is_ok())
+    }
+    if path == "/v1/sse-mixed-crlf-split" {
+        let c1 = "data: {\"stop_reason\":\r"
+        let c2 = "\ndata: \"tool_use\"}\r"
+        let c3 = "\r"
+        return .Some(tell(fd, "$STREAM_HEAD\r\n${chunk(c1)}${chunk(c2)}${chunk(c3)}0\r\n\r\n"))
+    }
+    if path == "/v1/sse-1mib-lf" { return .Some(send_chunked_bytes(fd, padded_sse_tool(MAX_EVENT, "\n").view_of())) }
+    if path == "/v1/sse-1mib-crlf" { return .Some(send_chunked_bytes(fd, padded_sse_tool(MAX_EVENT, "\r\n").view_of())) }
+    if path == "/v1/sse-1mib-plus1-lf" { return .Some(send_chunked_bytes(fd, padded_sse_tool(MAX_EVENT + 1, "\n").view_of())) }
+    if path == "/v1/sse-1mib-plus1-crlf" { return .Some(send_chunked_bytes(fd, padded_sse_tool(MAX_EVENT + 1, "\r\n").view_of())) }
     let body = match path {
         "/v1/sse-multiline-tool" => "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\n\n",
         "/v1/sse-multiline-crlf" => "event: content_block_start\r\ndata:{\"type\":\"content_block_start\",\r\n:keepalive\r\nid: 7\r\nretry: 1000\r\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}\r\n\r\n",
         "/v1/sse-multiline-eof" => "data: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"tool_use\",\"name\":\"read\",\"input\":{}}}",
         "/v1/sse-multiline-prose" => "data: {\"type\":\"content_block_delta\",\n:keepalive\ndata: \"delta\":{\"type\":\"text_delta\",\ndata: \"text\":\"The tool_use and function_call fields are optional.\"}}\n\n",
+        "/v1/sse-bare-cr" => "data: {\"stop_reason\":\rdata: \"tool_use\"}\r\r",
         _ => return .None,
     }
     .Some(tell(fd, "$STREAM_HEAD\r\n${chunk(body)}0\r\n\r\n"))
