@@ -1169,9 +1169,135 @@ priv fn check_cli_target_conflicts(l: Lab) needs { std.sys.Process, std.sys.Env 
     for (args, needle) in cases {
         let r = l.run(args, "", [])?
         need(r.code() == 2 && r.err.contains(needle) && r.err.contains("Try: bproxy ") && r.out.is_empty(), "conflict $args exited ${r.code()}: ${r.err}")?
+        let off = l.run(args, "", ["BPROXY_OFF=1"])?
+        need(off.code() == 2 && off.err.contains(needle) && off.err.contains("Try: bproxy ") && off.out.is_empty(), "BPROXY_OFF=1 conflict $args exited ${off.code()}: ${off.err}")?
     }
-    let off = l.run(["mcp", "--replay", tape.clone(), "--", "cat"], "", ["BPROXY_OFF=1"])?
-    need(off.code() == 2 && off.err.contains("--replay"), "BPROXY_OFF=1 mcp --replay -- cat exited ${off.code()}: ${off.err}")?
+    let off_http_ok = l.run(["http", "--upstream", "http://127.0.0.1:1"], "", ["BPROXY_OFF=1"])?
+    same_count("BPROXY_OFF=1 valid http", off_http_ok.code(), 78)?
+    let off_mcp_ok = l.run(["mcp", "--replay", tape.clone()], "", ["BPROXY_OFF=1"])?
+    same_count("BPROXY_OFF=1 valid mcp --replay", off_mcp_ok.code(), 78)?
+}
+
+priv fn check_mcp_replay_closed_fifo(l: Lab)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw }
+{
+    let tape = l.path("mcp_sigpipe_tape.jsonl")
+    let req_json = call(1, "ping", "{}")
+    let res_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong\"}]}}"
+    let row = record_line(rpc_record(RpcNote {
+        from: "exchange", method: "tools/call", tool: "ping",
+        request: std.bytes.of_str(req_json), response: std.bytes.of_str(res_json),
+        req_bytes: req_json.len(), res_bytes: res_json.len(),
+    }))
+    try { std.sys.Fs.write_atomic(tape, row.view_of())? } catch { e => fail flaw_io("cannot write mcp replay tape", e) }
+
+    let fifo = l.path("mcp_closed.fifo")
+    make_fifo(fifo)?
+    let reader: Option<std.os.Fd> = .Some(std.sys.Fs.open(fifo, .ReadNonBlock) catch { e => fail flaw_io("cannot open mcp fifo reader", e) })
+    defer { match move reader { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+
+    let cmd = l.command(["mcp", "--replay", tape, "--log", fifo], [])
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })? }
+        catch { e => fail flaw_io("cannot start bproxy mcp --replay", e) }
+    let out = std.bytes.Bytes.new()
+    let step_err: Option<Flaw> = try {
+        try { child.write_all("$req_json\n")? } catch { e => fail flaw_io("cannot send mcp replay req 1", e) }
+        while std.bytes.find_byte(out.view_of(), 0, out.len(), '\n') >= out.len() {
+            let n = child.read_stdout_within(mut out, 10 * NS_PER_S) catch { e => fail flaw_io("no stdout from mcp replay", e) }
+            if n == 0 { fail Flaw { why: "bproxy mcp --replay closed stdout before answer 1" } }
+        }
+        let sink = std.bytes.Bytes.with_capacity(4096)
+        if reader is .Some(rfd) {
+            for _ in 0..20 {
+                sink.clear()
+                let n = std.sys.Fs.read_some_max(rfd, mut sink, 4096) catch { std.sys.IoError { .. } => 0 }
+                if n > 0 { break }
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+        let closing = std.mem.replace(mut reader, .None)
+        match move closing { .Some(rfd) => std.sys.Fs.close_quiet(move rfd), .None => () }
+        let req2 = call(2, "ping", "{}")
+        try { child.write_all("$req2\n")? } catch { e => fail flaw_io("cannot send mcp replay req 2", e) }
+        child.close_stdin()
+        .None
+    } catch { e => .Some(e) }
+    if step_err is .Some(f) {
+        std.sys.IoChild.abort(move child)
+        fail f
+    }
+    let finished = try { std.sys.IoChild.close(move child)? } catch { e => fail flaw_io("cannot wait for bproxy mcp --replay", e) }
+    let ran = Ran { status: finished.status, out: finished.stdout, err: finished.stderr }
+    need(ran.code() == 1, "mcp --replay on closed FIFO exited ${ran.code()} (expected 1, not SIGPIPE): ${ran.err}")?
+    need(ran.err.contains("the recorder cannot write") && ran.err.contains("the recorder failed writing the log"), "mcp --replay closed FIFO missing diagnostic: ${ran.err}")?
+}
+
+priv fn check_paused_fifo_strict_fifo_order(l: Lab, u: Upstream)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    let fifo = l.path("strict_order.fifo")
+    let drained = l.path("strict_order.jsonl")
+    make_fifo(fifo)?
+    let reader_fd = std.sys.Fs.open(fifo, .ReadNonBlock) catch { e => fail flaw_io("cannot open strict_order fifo", e) }
+    defer std.sys.Fs.close_quiet(move reader_fd)
+
+    let resume = Atomic.new(false)
+    let stop_empty = Atomic.new(false)
+    let p = l.serve(["--upstream", u.url(), "--log", fifo.clone(), "--log-requests", "--max-loops", "0"])?
+    let port = p.port
+
+    // 16 MiB first request body + 4,095 small follow-ups on one persistent connection while FIFO is paused.
+    let big = std.bytes.Bytes.with_capacity(16_777_216)
+    big.push_str("{\"pad\":\"")
+    for _ in 0..16_777_206u64 { big.push_byte('x') }
+    big.push_str("\"}")
+    let total: u64 = 4096
+    let drain_res: Result<u64, Flaw> = .Ok(0)
+    let run_err: Option<Flaw> = .None
+    scope {
+        let drainer = fork { drain_fifo_to_file(reader_fd, drained, resume, stop_empty) }
+        let send_err: Option<Flaw> = try {
+            let c = Client.connect(port)?
+            defer Client.close(move c)
+            c.send(request("POST", "/item/1", "", big.view_of()).view_of())?
+            let r1 = c.receive("POST")?
+            same_count("strict-order req 1 status", r1.status, 200)?
+            for i in 2..total + 1 {
+                let body = "{\"n\":$i}"
+                c.send(request("POST", "/item/$i", "", body).view_of())?
+                let ri = c.receive("POST")?
+                same_count("strict-order req $i status", ri.status, 200)?
+            }
+            .None
+        } catch { e => .Some(e) }
+        resume.store(true, std.sync.Ordering.Release)
+        let stopped = try Running.stop(move p)
+        stop_empty.store(true, std.sync.Ordering.Release)
+        drain_res = std.tasks.Task.join_ok(move drainer)
+        if send_err is .Some(f) {
+            run_err = .Some(f)
+        } else {
+            match stopped {
+                .Ok(ended) => {
+                    if ended.code() != 0 { run_err = .Some(Flaw { why: "strict-order paused-FIFO proxy exited ${ended.code()}: ${ended.err}" }) }
+                },
+                .Err(f) => { run_err = .Some(f) },
+            }
+        }
+    }
+    if run_err is .Some(f) { fail f }
+    let _ = drain_res?
+
+    let seen: Vec<str> = []
+    try { read_log(drained) { r => seen.push(r.target.clone()) }? } catch { Trouble { why, .. } => fail Flaw { why } }
+    same_count("strict-order paused-FIFO record count", seen.len(), total)?
+    for i in 0..total {
+        let want = "/item/${i + 1}"
+        if seen[i] != want {
+            fail Flaw { why: "out-of-order log at index $i: expected $want, got ${seen[i]}" }
+        }
+    }
+    check_no_spill_files(l.root)?
 }
 
 priv fn check_64_workers_regular_file(l: Lab, u: Upstream)
@@ -1364,8 +1490,10 @@ pub fn check_fifo_spool_and_conflicts(l: Lab, u: Upstream) -> str
     needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
 {
     check_cli_target_conflicts(l)?
+    check_mcp_replay_closed_fifo(l)?
+    check_paused_fifo_strict_fifo_order(l, u)?
     check_64_workers_regular_file(l, u)?
     check_64_workers_fifo_stall(l, u)?
     check_paused_fifo_overload(l, u)?
-    "68,016/68,016 paused-FIFO 503s spooled losslessly with 0 leftover temp files, 64 workers x 1,536 mixed requests (regular file + 1.2s FIFO stall) had 0 spurious 503s, and conflicting CLI targets exit 2"
+    "strict-FIFO 16 MiB+4,096 paused-FIFO ordering (0 out-of-order), 68,016/68,016 lossless overload, 64-worker 0-503 stall, MCP replay closed-FIFO EPIPE exit 1, and BPROXY_OFF=1 conflict exit 2"
 }

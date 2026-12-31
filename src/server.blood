@@ -12,18 +12,18 @@ pub fn Desk.new(plan: HttpPlan, move cassette: Option<Cassette>) -> Desk needs {
     let tape = cassette ?? Cassette.empty()
     Desk {
         plan: plan.clone(), roots: move roots, routes: Mutex.new(Routes {}), breaker: Mutex.new(Breaker.new(plan.max_loops, plan.window_ns)), cassette: Mutex.new(move tape), replaying,
-        outbox: std.sync.Channel.new<Note>(1024), overflow: Mutex.new(Overflow {}), busy: Atomic.new(0u64), open: Atomic.new(0u64),
+        inbox: Mutex.new(NoteQueue {}), notify: std.sync.Channel.new<()>(1), busy: Atomic.new(0u64), open: Atomic.new(0u64),
     }
 }
 
 pub fn Desk.close(move desk: Desk) {
-    let Desk { plan: _, roots, routes, breaker, cassette, replaying: _, outbox, overflow, busy: _, open: _ } = move desk
+    let Desk { plan: _, roots, routes, breaker, cassette, replaying: _, inbox, notify, busy: _, open: _ } = move desk
     match move roots { .Some(r) => std.sync.Shared.release(move r), .None => () }
     let _ = Mutex.into_inner(move routes)
     let _ = Mutex.into_inner(move breaker)
     let _ = Mutex.into_inner(move cassette)
-    std.sync.Channel.release(move outbox)
-    let _ = Mutex.into_inner(move overflow)
+    let _ = Mutex.into_inner(move inbox)
+    std.sync.Channel.release(move notify)
 }
 
 priv fn linger_refused(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -201,9 +201,9 @@ fn run_http_observed(mut refused: bool, plan: HttpPlan, replay: str, signals: st
     let failed: Option<std.sys.IoError> = .None
     let rec = RecordOutcome {}
     scope {
-        let recorder = fork { record_session_with_overflow(plan.recorder, log, desk.outbox, desk.overflow) }
+        let recorder = fork { record_queue_session(plan.recorder, log, desk.inbox, desk.notify) }
         failed = try { accept_until_signal(desk, listener, signals)?; .None } catch { e => .Some(e) }
-        std.sync.Channel.close(desk.outbox)
+        close_note_queue(desk.inbox, desk.notify)
         rec = std.tasks.Task.join_ok(move recorder)
         refused = rec.refused
     }

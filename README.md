@@ -218,7 +218,7 @@ to finish before cancelling socket waits.
 
 ## Off switch and exit status
 
-`BPROXY_OFF=1` turns bproxy off: `mcp` hands its own streams to the server and stays out, `http` exits with 78.
+`BPROXY_OFF=1` turns bproxy off after validating flags: `mcp` hands its own streams to the server and stays out, `http` and `mcp --replay` exit with 78, and contradictory targets still exit with 2.
 
 Exit status: 0 done, 1 failed, 2 wrong usage, 78 turned off. `mcp` exits with the status of its server.
 
@@ -264,7 +264,7 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 30. Local rejections (`413`, chunked `413`, `508`, `504`, concurrent mixed `200`/`413`) logged, redacted and counted in `stats`
 31. Replay circuit breaker enforcement (`--replay` and `--strict-replay`, `--max-loops 1` and `6`, HTTP and MCP) and incomplete JSONL `bad_lines` validation in `stats`
 32. WHATWG SSE `data:` stream parsing (LF, CRLF, bare CR, chunk-split CRLF, leading UTF-8 BOM, comments, EOF, prose control, and exact 1 MiB / 1 MiB+1 boundary parity) across live, `--replay` and `--strict-replay`, plus unified HTTP JSONL record validation across `stats`, `inspect`, and replay
-33. Sustained paused-FIFO overload beyond `OVERFLOW_CAP` (68,016/68,016 lossless delivery via private unlinked `0600` spill file), 64 concurrent workers × 1,536 mixed binary/UTF-8 requests under a 1.2 s paused FIFO with zero spurious 503s, and exit-2 rejection of conflicting `http --upstream --replay` and `mcp --replay -- COMMAND` targets
+33. Strict-FIFO paused-FIFO ordering (16 MiB first body + 4,095 follow-ups with `--log-requests`, 0 out-of-order records), sustained paused-FIFO overload beyond `OVERFLOW_CAP` (68,016/68,016 lossless delivery via private unlinked `0600` spill file), 64 concurrent workers × 1,536 mixed binary/UTF-8 requests under a 1.2 s paused FIFO with zero spurious 503s, `mcp --replay` closed-FIFO `EPIPE` exit-1 handling (no `SIGPIPE` crash), and exit-2 rejection of conflicting `http --upstream --replay` and `mcp --replay -- [COMMAND]` targets both normally and under `BPROXY_OFF=1`
 
 ## Local telemetry
 

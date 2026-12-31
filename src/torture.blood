@@ -42,7 +42,7 @@ const NAMES: [str; 33] = [
     "local rejections are logged, redacted and counted in stats",
     "replay circuit breaker and incomplete stats records",
     "multiline SSE tool detection and strict HTTP method stats validation",
-    "lossless paused-FIFO spooling, 64-worker stall stability and CLI target conflicts",
+    "strict-FIFO paused-FIFO spooling, 64-worker stall, MCP replay SIGPIPE and BPROXY_OFF=1 conflicts",
 ]
 
 /// The checks that need the scripted upstream.

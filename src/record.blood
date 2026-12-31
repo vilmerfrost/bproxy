@@ -240,18 +240,21 @@ pub fn open_log(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
     } catch { e => fail io_trouble("cannot open the log", e) }
 }
 
-/// Maximum records buffered in memory when `report_nowait` spills past the bounded channel.
+/// Maximum records buffered in memory in the strict-FIFO HTTP recorder queue.
 pub const OVERFLOW_CAP: u64 = 65_536
 /// Maximum scrubbed JSONL bytes held in RAM before spilling to a private 0600 unlinked temp file.
 pub const SPOOL_MEM_CAP: u64 = 4_194_304
 /// Read/write batch size for the log writer and spill tail buffer.
 const SPOOL_CHUNK: u64 = 65_536
 
-pub struct Overflow {
-    pub items: Vec<Note> = [],
+/// Single mutex-protected strict-FIFO queue for HTTP recorder notes.
+pub struct NoteQueue {
+    pub items: std.VecDeque<Note> = std.VecDeque.new(),
     pub dropped: u64 = 0,
-    /// True while a recorder task is actively draining `outbox` and `overflow`.
+    /// True while a recorder task is actively draining this queue.
     pub active: bool = false,
+    /// True once no more notes will be enqueued and the recorder should exit after draining.
+    pub closed: bool = false,
 }
 
 @derive(Copy)
@@ -269,13 +272,15 @@ pub fn record_loss_why(o: RecordOutcome) -> str {
     else { "the recorder failed writing the log" }
 }
 
-fn push_overflow(mut ov: Overflow, move item: Note, cap: u64) {
-    if ov.items.len() < cap { ov.items.push(move item) }
-    else { ov.dropped += 1 }
+fn push_note(mut q: NoteQueue, move item: Note, cap: u64) {
+    if q.items.len() < cap { q.items.push_back(move item) }
+    else { q.dropped += 1 }
 }
 
-priv fn drain_overflow(overflow: Mutex<Overflow>) -> (Vec<Note>, u64) {
-    overflow.with { mut ov => (std.mem.replace(mut ov.items, []), ov.dropped) }
+/// Marks the queue closed and wakes the recorder so it drains all remaining notes in FIFO order and exits.
+pub fn close_note_queue(queue: Mutex<NoteQueue>, notify: std.sync.Channel<()>) {
+    queue.with { mut q => q.closed = true }
+    std.sync.Channel.close(notify)
 }
 
 priv fn spill_dirs(log_path: str) -> Vec<str> {
@@ -519,70 +524,94 @@ priv fn record_note(plan: RecorderPlan, has_log: bool, spool: Mutex<SpoolState>,
     }
 }
 
-priv fn drain_recorder_loop(plan: RecorderPlan, has_log: bool, inbox: std.sync.Channel<Note>, overflow: Mutex<Overflow>, spool: Mutex<SpoolState>, wake: std.sync.Channel<()>, mut state: RecorderState)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
-{
-    while true {
-        let got = inbox.try_recv()
-        if got is .Err(.Closed) { break }
-        if got.is_ok() {
-            let .Ok(note) = move got else { continue }
-            let flush = inbox.len() == 0 && (plan.quota_out.is_empty() || overflow.with { mut ov => ov.items.is_empty() })
-            record_note(plan, has_log, spool, wake, move note, flush, mut state)
-            continue
-        }
-        let (extra, dropped) = drain_overflow(overflow)
-        report_overflow_drops(dropped, mut state)
-        if !extra.is_empty() {
-            let total = extra.len()
-            let idx: u64 = 0
-            for note in move extra {
-                idx += 1
-                let flush = idx == total && inbox.len() == 0
-                record_note(plan, has_log, spool, wake, move note, flush, mut state)
-            }
-            continue
-        }
-        // Overflow was checked empty after inbox was observed empty. Any concurrent report_nowait
-        // that pushes to overflow must first observe inbox full under the overflow mutex, so recv
-        // cannot block forever while overflow holds an item.
-        let note = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-        let flush = inbox.len() == 0 && (plan.quota_out.is_empty() || overflow.with { mut ov => ov.items.is_empty() })
-        record_note(plan, has_log, spool, wake, move note, flush, mut state)
-    }
-    while true {
-        let (extra, dropped) = drain_overflow(overflow)
-        report_overflow_drops(dropped, mut state)
-        if extra.is_empty() { break }
-        let total = extra.len()
-        let idx: u64 = 0
-        for note in move extra {
-            idx += 1
-            record_note(plan, has_log, spool, wake, move note, idx == total, mut state)
-        }
-    }
-    if state.pending {
-        let qerr: Option<std.sys.IoError> = try {
-            write_private(plan.quota_out, "${std.json.encode(state.quota.snapshot(std.time.wall_ns()))}\n")?
-            state.pending = false
-            .None
-        } catch { e => .Some(e) }
-        if qerr is .Some(e) && !state.told {
-            state.told = true
-            std.sys.Stdio.eprintln("bproxy: ${io_trouble("the recorder cannot write", e).why}")
-        }
+priv fn flush_pending_quota(plan: RecorderPlan, mut state: RecorderState) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !state.pending { return }
+    let qerr: Option<std.sys.IoError> = try {
+        write_private(plan.quota_out, "${std.json.encode(state.quota.snapshot(std.time.wall_ns()))}\n")?
+        state.pending = false
+        .None
+    } catch { e => .Some(e) }
+    if qerr is .Some(e) && !state.told {
+        state.told = true
+        std.sys.Stdio.eprintln("bproxy: ${io_trouble("the recorder cannot write", e).why}")
     }
 }
 
-/// Writes notes from both the bounded channel and its overflow buffer until the channel is closed
-/// and both queues and the log spool are empty. A stalled log/FIFO spills scrubbed JSONL to a
-/// private 0600 unlinked file so records are never dropped under backpressure.
+priv enum QueueStep {
+    Item { note: Note, empty: bool, dropped: u64 },
+    Wait { dropped: u64 },
+    Done { dropped: u64 },
+}
+
+priv fn drain_queue_loop(plan: RecorderPlan, has_log: bool, queue: Mutex<NoteQueue>, notify: std.sync.Channel<()>, spool: Mutex<SpoolState>, wake: std.sync.Channel<()>, mut state: RecorderState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    while true {
+        let step: QueueStep = queue.with { mut q =>
+            match q.items.pop_front() {
+                .Some(note) => QueueStep.Item { note: move note, empty: q.items.is_empty(), dropped: q.dropped },
+                .None => if q.closed { QueueStep.Done { dropped: q.dropped } } else { QueueStep.Wait { dropped: q.dropped } },
+            }
+        }
+        match move step {
+            .Item { note, empty, dropped } => {
+                report_overflow_drops(dropped, mut state)
+                record_note(plan, has_log, spool, wake, move note, empty, mut state)
+            },
+            .Wait { dropped } => {
+                report_overflow_drops(dropped, mut state)
+                if (try notify.recv()).is_err() {
+                    while true {
+                        let next: Option<(Note, bool, u64)> = queue.with { mut q =>
+                            match q.items.pop_front() {
+                                .Some(note) => .Some((move note, q.items.is_empty(), q.dropped)),
+                                .None => .None,
+                            }
+                        }
+                        let .Some((note, empty, d)) = move next else { break }
+                        report_overflow_drops(d, mut state)
+                        record_note(plan, has_log, spool, wake, move note, empty, mut state)
+                    }
+                    break
+                }
+            },
+            .Done { dropped } => {
+                report_overflow_drops(dropped, mut state)
+                break
+            },
+        }
+    }
+    flush_pending_quota(plan, mut state)
+}
+
+priv fn drain_channel_loop(plan: RecorderPlan, has_log: bool, inbox: std.sync.Channel<Note>, spool: Mutex<SpoolState>, wake: std.sync.Channel<()>, mut state: RecorderState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    while true {
+        let note = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        record_note(plan, has_log, spool, wake, move note, inbox.len() == 0, mut state)
+    }
+    flush_pending_quota(plan, mut state)
+}
+
+priv fn finish_spool(move spool: Mutex<SpoolState>, move wake: std.sync.Channel<()>, refused: bool, queue_dropped: u64) -> RecordOutcome
+    needs { std.sys.Fs }
+{
+    let final_spool = Mutex.into_inner(move spool)
+    let SpoolState { mem: _, mem_at: _, spill, spill_read: _, spill_write: _, log_path: _, mem_cap: _, closed: _, lost, write_failed, told: _ } = move final_spool
+    match move spill { .Some(sfd) => std.sys.Fs.close_quiet(move sfd), .None => () }
+    std.sync.Channel.release(move wake)
+    RecordOutcome { refused, dropped: queue_dropped + lost, write_failed }
+}
+
+/// Writes notes from the single strict-FIFO `NoteQueue` until closed and empty. A stalled
+/// log/FIFO spills scrubbed JSONL to a private 0600 unlinked file so records are never dropped.
 // Only a withheld body counts as a refusal. Routine redaction still records a body.
-fn record_session_with_spool_cap(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>, overflow: Mutex<Overflow>, mem_cap: u64) -> RecordOutcome
+fn record_queue_with_spool_cap(plan: RecorderPlan, log: Option<std.os.Fd>, queue: Mutex<NoteQueue>, notify: std.sync.Channel<()>, mem_cap: u64) -> RecordOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
-    overflow.with { mut ov => ov.active = true }
-    defer { overflow.with { mut ov => ov.active = false } }
+    queue.with { mut q => q.active = true }
+    defer { queue.with { mut q => q.active = false } }
     let state = RecorderState { quota: Quota.new(plan.account) }
     let spool = Mutex.new(SpoolState { mem: std.bytes.Bytes.new(), log_path: plan.log.clone(), mem_cap })
     let wake = std.sync.Channel.new<()>(1)
@@ -593,30 +622,46 @@ fn record_session_with_spool_cap(plan: RecorderPlan, log: Option<std.os.Fd>, inb
         } else {
             .None
         }
-        drain_recorder_loop(plan, has_log, inbox, overflow, spool, wake, mut state)
+        drain_queue_loop(plan, has_log, queue, notify, spool, wake, mut state)
         spool.with { mut st => st.closed = true }
         std.sync.Channel.close(wake)
         match move writer { .Some(w) => std.tasks.Task.join_ok(move w), .None => () }
     }
-    let final_spool = Mutex.into_inner(move spool)
-    let SpoolState { mem: _, mem_at: _, spill, spill_read: _, spill_write: _, log_path: _, mem_cap: _, closed: _, lost, write_failed, told: _ } = move final_spool
-    match move spill { .Some(sfd) => std.sys.Fs.close_quiet(move sfd), .None => () }
-    std.sync.Channel.release(move wake)
-    let ov_dropped = overflow.with { mut ov => ov.dropped }
-    RecordOutcome { refused: state.refused, dropped: ov_dropped + lost, write_failed }
+    let dropped = queue.with { mut q => q.dropped }
+    finish_spool(move spool, move wake, state.refused, dropped)
 }
 
-fn record_session_with_overflow(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>, overflow: Mutex<Overflow>) -> RecordOutcome
+fn record_queue_session(plan: RecorderPlan, log: Option<std.os.Fd>, queue: Mutex<NoteQueue>, notify: std.sync.Channel<()>) -> RecordOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
-    record_session_with_spool_cap(plan, log, inbox, overflow, SPOOL_MEM_CAP)
+    record_queue_with_spool_cap(plan, log, queue, notify, SPOOL_MEM_CAP)
+}
+
+/// Writes notes from a single FIFO channel until closed and empty, with configurable spool cap.
+fn record_session_with_spool_cap(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>, mem_cap: u64) -> RecordOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let state = RecorderState { quota: Quota.new(plan.account) }
+    let spool = Mutex.new(SpoolState { mem: std.bytes.Bytes.new(), log_path: plan.log.clone(), mem_cap })
+    let wake = std.sync.Channel.new<()>(1)
+    let has_log = log.is_some()
+    scope {
+        let writer: Option<std.tasks.Task<(), std.tasks.NoError>> = if has_log {
+            .Some(fork { log_writer_loop(log, spool, wake) })
+        } else {
+            .None
+        }
+        drain_channel_loop(plan, has_log, inbox, spool, wake, mut state)
+        spool.with { mut st => st.closed = true }
+        std.sync.Channel.close(wake)
+        match move writer { .Some(w) => std.tasks.Task.join_ok(move w), .None => () }
+    }
+    finish_spool(move spool, move wake, state.refused, 0)
 }
 
 /// Writes notes until the channel is closed and empty.
 fn record_session(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>) -> RecordOutcome
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
-    let overflow = Mutex.new(Overflow {})
-    defer { let _ = Mutex.into_inner(move overflow) }
-    record_session_with_overflow(plan, log, inbox, overflow)
+    record_session_with_spool_cap(plan, log, inbox, SPOOL_MEM_CAP)
 }

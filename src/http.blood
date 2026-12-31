@@ -37,9 +37,10 @@ pub struct Desk {
     /// Empty unless `replaying`.
     pub cassette: Mutex<Cassette>,
     pub replaying: bool,
-    pub outbox: std.sync.Channel<Note>,
-    /// Spilled notes from non-blocking `report_nowait` when `outbox` is full under backpressure.
-    pub overflow: Mutex<Overflow>,
+    /// Single strict-FIFO recorder queue shared by all client connections.
+    pub inbox: Mutex<NoteQueue>,
+    /// Wake-up signal (empty -> non-empty or shutdown) for the recorder task; carries no `Note` payloads.
+    pub notify: std.sync.Channel<()>,
     /// Requests that are being answered, and connections that are open.
     pub busy: Atomic<u64>,
     pub open: Atomic<u64>,
@@ -441,33 +442,31 @@ priv fn Desk.report(desk: Desk, move x: Exchange) needs { std.sys.Clock } {
     desk.report_nowait(move x)
 }
 
-/// Non-blocking lossless enqueue into the recorder (`outbox` -> `overflow`).
+/// Non-blocking strict-FIFO lossless enqueue into the single recorder queue (`inbox`).
 /// Never blocks on slow log/FIFO writes because the recorder drains into its disk-backed spool continuously.
 /// Only yields briefly if burst producers momentarily outrun the recorder CPU past `OVERFLOW_CAP`.
 fn Desk.report_nowait(desk: Desk, move x: Exchange) needs { std.sys.Clock } {
     if desk.plan.recorder.is_idle() { return }
-    let slot: Option<Note> = match desk.outbox.try_send(Note.Web(move x)) {
-        .Ok(_) => return,
-        .Err(.Full { item }) => .Some(move item),
-        .Err(.Closed { item: _ }) => return,
-    }
+    let slot: Option<Note> = .Some(Note.Web(move x))
     while slot.is_some() {
-        let wait = desk.overflow.with { mut ov =>
-            let .Some(cur) = std.mem.replace(mut slot, .None) else { return false }
-            match desk.outbox.try_send(move cur) {
-                .Ok(_) => false,
-                .Err(.Closed { item: _ }) => false,
-                .Err(.Full { item: spilled }) => {
-                    if !ov.active || ov.items.len() < OVERFLOW_CAP {
-                        push_overflow(mut ov, move spilled, OVERFLOW_CAP)
-                        false
-                    } else {
-                        slot = .Some(move spilled)
-                        true
-                    }
-                },
+        let (wait, should_wake) = desk.inbox.with { mut q =>
+            if q.closed {
+                let _ = std.mem.replace(mut slot, .None)
+                (false, false)
+            } else if q.active && q.items.len() >= OVERFLOW_CAP {
+                (true, false)
+            } else {
+                match std.mem.replace(mut slot, .None) {
+                    .Some(cur) => {
+                        let was_empty = q.items.is_empty()
+                        push_note(mut q, move cur, OVERFLOW_CAP)
+                        (false, was_empty)
+                    },
+                    .None => (false, false),
+                }
             }
         }
+        if should_wake { let _ = desk.notify.try_send(()) }
         if !wait { return }
         std.time.sleep(std.time.millis(1))
     }

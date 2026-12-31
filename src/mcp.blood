@@ -334,12 +334,13 @@ priv fn Tap.finish(move t: Tap) -> u8 needs { std.sys.Process, std.sys.Poll } {
 }
 
 /// Answers from a cassette. No server is started.
-pub fn replay_mcp(plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
+pub fn replay_mcp(plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
     let refused = false
     replay_mcp_observed(mut refused, plan, path)?
 }
 
-fn replay_mcp_observed(mut refused: bool, plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
+fn replay_mcp_observed(mut refused: bool, plan: McpPlan, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
+    std.sys.Process.ignore_sigpipe()
     let tape = Cassette.load(path, "mcp", plan.strict_replay)?
     let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
     defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }

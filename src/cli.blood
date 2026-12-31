@@ -154,8 +154,8 @@ priv fn http_command(raw: Vec<str>, off: bool, mut refused: bool) -> u8
         "--ready-file", "--max-body", "--max-capture", "--timeout", "--max-conns",
     ], ["--log-requests", "--strict-replay"])?
     if a.has("--help") { return show_help("http")? }
-    if off { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1"); return 78 }
     let plan = http_plan(a, mut refused)?
+    if off { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1"); return 78 }
     // Before the first other thread, so that none of them takes the signal.
     let signals = open_signals()?
     defer { tolerate(try std.sys.Signals.close(move signals)) }
@@ -168,8 +168,8 @@ priv fn mcp_command(raw: Vec<str>, off: bool, mut refused: bool) -> u8
 {
     let a = Args.parse(raw, ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], ["--strict-replay"])?
     if a.has("--help") { return show_help("mcp")? }
-    if off && a.rest.is_empty() { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1, and there is no command to run"); return 78 }
     let plan = mcp_plan(a)?
+    if off && plan.command.is_empty() { std.sys.Stdio.eprintln("bproxy: turned off by BPROXY_OFF=1, and there is no command to run"); return 78 }
     if !off && !a.text("--replay").is_empty() { replay_mcp_observed(mut refused, plan, a.text("--replay"))?; return 0 }
     let signals = open_signals()?
     defer { tolerate(try std.sys.Signals.close(move signals)) }

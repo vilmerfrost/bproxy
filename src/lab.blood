@@ -324,6 +324,7 @@ priv fn play_sse_multiline(fd: std.os.Fd, path: str) -> Option<bool> needs { std
 priv fn play(u: Upstream, fd: std.os.Fd, h: Head, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
     let path = h.target.split("?")[0].clone()
     if play_sse_multiline(fd, path) is .Some(ok) { return ok }
+    if path.starts_with("/item/") { return json_answer(fd, "200 OK", "", "{\"ok\":true}") }
     match path {
         "/v1/conflict" => tell(fd, "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
         "/v1/invalid-reason" => tell(fd, "HTTP/1.1 200 OK\nInjected: true\r\nContent-Length: 0\r\n\r\n"),

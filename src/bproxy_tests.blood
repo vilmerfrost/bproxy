@@ -622,7 +622,7 @@ test "stats handles empty, whitespace, corrupt lines and 4xx/5xx breakdowns" {
     }
 }
 
-test "report_nowait spills past full channel and drains losslessly on shutdown" {
+test "report_nowait enqueues in strict FIFO order and drains losslessly on shutdown" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bproxy-overflow")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -640,6 +640,8 @@ test "report_nowait spills past full channel and drains losslessly on shutdown" 
         for i in 0..total {
             desk.report_nowait(Exchange {
                 at_ns: 1_700_000_000_000_000_000 + i.to_i64(),
+                method: "GET",
+                target: "/item/$i",
                 provider: "unknown",
                 status: 503,
                 res_bytes: 120,
@@ -649,26 +651,90 @@ test "report_nowait spills past full channel and drains losslessly on shutdown" 
                 skip_key: true,
             })
         }
-        assert desk.outbox.len() == 1024
-        let (spilled, dropped) = desk.overflow.with { mut ov => (ov.items.len(), ov.dropped) }
-        assert spilled == total - 1024 && dropped == 0
+        let (queued, dropped) = desk.inbox.with { mut q => (q.items.len(), q.dropped) }
+        assert queued == total && dropped == 0
 
-        std.sync.Channel.close(desk.outbox)
-        let rec = record_session_with_overflow(desk.plan.recorder, log, desk.outbox, desk.overflow)
+        close_note_queue(desk.inbox, desk.notify)
+        let rec = record_queue_session(desk.plan.recorder, log, desk.inbox, desk.notify)
         assert !rec.refused && !rec.lost()
-        let remaining = desk.overflow.with { mut ov => ov.items.len() }
+        let remaining = desk.inbox.with { mut q => q.items.len() }
         assert remaining == 0
+
+        let seen: Vec<str> = []
+        read_log(log_path) { r => seen.push(r.target.clone()) }?
+        assert seen.len() == total
+        for i in 0..total { assert seen[i] == "/item/$i" }
 
         let s = stats_of(log_path)?
         assert s.calls == total && s.http_calls == total && s.errors == total && s.status_5xx == total && s.bad_lines == 0
         assert s.error_counts.lookup("503") == .Some(total)
 
-        // Overflow cap stops unbounded growth and increments the dropped counter.
-        let capped = Overflow {}
+        // Queue cap stops unbounded growth when inactive and increments the dropped counter.
+        let capped = NoteQueue {}
         for _ in 0..3 {
-            push_overflow(mut capped, Note.Web(Exchange { status: 503, error: "too_many_connections", local: true, skip_key: true }), 2)
+            push_note(mut capped, Note.Web(Exchange { status: 503, error: "too_many_connections", local: true, skip_key: true }), 2)
         }
         assert capped.items.len() == 2 && capped.dropped == 1
+    }
+}
+
+test "strict FIFO queue preserves monotonic order when a large first body delays the recorder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-fifo-order")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let log_path = tmp.join("ordered.jsonl")?
+        let plan = HttpPlan {
+            listen: std.sys.SocketAddr.localhost(0),
+            recorder: RecorderPlan { log: log_path.clone(), requests: true },
+        }
+        let desk = Desk.new(plan, .None)?
+        defer Desk.close(move desk)
+        let log = Option.Some(open_log(log_path)?)
+        defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+
+        // 4 MiB first request body keeps the recorder busy scrubbing/hashing/spilling while
+        // 2,048 subsequent small records burst into the queue concurrently.
+        let big = std.bytes.Bytes.with_capacity(4_194_304)
+        big.push_str("{\"pad\":\"")
+        for _ in 0..4_194_294u64 { big.push_byte('a') }
+        big.push_str("\"}")
+        let total: u64 = 2048
+        let rec = RecordOutcome {}
+        scope {
+            let recorder = fork { record_queue_with_spool_cap(desk.plan.recorder, log, desk.inbox, desk.notify, 4096) }
+            desk.report_nowait(Exchange {
+                at_ns: 1_700_000_000_000_000_001,
+                method: "POST",
+                target: "/item/1",
+                status: 200,
+                req_bytes: big.len(),
+                request: big.into_vec(),
+                res_bytes: 11,
+                kept: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"ok\":true}")),
+            })
+            for i in 2..total + 1 {
+                let small = "{\"n\":$i}"
+                desk.report_nowait(Exchange {
+                    at_ns: 1_700_000_000_000_000_000 + i.to_i64(),
+                    method: "POST",
+                    target: "/item/$i",
+                    status: 200,
+                    req_bytes: small.len(),
+                    request: std.bytes.of_str(small),
+                    res_bytes: 11,
+                    kept: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"ok\":true}")),
+                })
+            }
+            close_note_queue(desk.inbox, desk.notify)
+            rec = std.tasks.Task.join_ok(move recorder)
+        }
+        assert !rec.refused && !rec.lost()
+        let seen: Vec<str> = []
+        read_log(log_path) { r => seen.push(r.target.clone()) }?
+        assert seen.len() == total
+        for i in 0..total { assert seen[i] == "/item/${i + 1}" }
+        let entries = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1 && entries[0].name == "ordered.jsonl"
     }
 }
 
@@ -1154,8 +1220,6 @@ test "recorder spools past memory cap in strict order, leaves zero temp files, a
         let total: u64 = 500
         let ch = std.sync.Channel.new<Note>(1024)
         defer std.sync.Channel.release(move ch)
-        let overflow = Mutex.new(Overflow {})
-        defer { let _ = Mutex.into_inner(move overflow) }
         for i in 0..total {
             let _ = ch.send(Note.Web(Exchange {
                 at_ns: 1_700_000_000_000_000_000 + i.to_i64(),
@@ -1168,7 +1232,7 @@ test "recorder spools past memory cap in strict order, leaves zero temp files, a
         }
         std.sync.Channel.close(ch)
         // Tiny 1024-byte memory cap forces repeated spill-to-disk and drain cycles.
-        let rec = record_session_with_spool_cap(RecorderPlan { log: log_path.clone() }, log, ch, overflow, 1024)
+        let rec = record_session_with_spool_cap(RecorderPlan { log: log_path.clone() }, log, ch, 1024)
         assert !rec.refused && !rec.lost()
 
         // Verify strict chronological order and zero leftover spill files.
@@ -1185,8 +1249,6 @@ test "recorder spools past memory cap in strict order, leaves zero temp files, a
         defer { match move flog { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
         let fch = std.sync.Channel.new<Note>(16)
         defer std.sync.Channel.release(move fch)
-        let fov = Mutex.new(Overflow {})
-        defer { let _ = Mutex.into_inner(move fov) }
         for i in 0..10u64 {
             let _ = fch.send(Note.Web(Exchange {
                 at_ns: 1_700_000_000_000_000_000 + i.to_i64(),
@@ -1200,7 +1262,7 @@ test "recorder spools past memory cap in strict order, leaves zero temp files, a
         }
         std.sync.Channel.close(fch)
         let spill_err_rec = provide { FailSpillOrWrite(true, false) } {
-            record_session_with_spool_cap(RecorderPlan { log: fail_path.clone() }, flog, fch, fov, 64)
+            record_session_with_spool_cap(RecorderPlan { log: fail_path.clone() }, flog, fch, 64)
         }
         assert spill_err_rec.lost() && spill_err_rec.dropped > 0
 
@@ -1210,19 +1272,17 @@ test "recorder spools past memory cap in strict order, leaves zero temp files, a
         defer { match move wlog { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
         let wch = std.sync.Channel.new<Note>(4)
         defer std.sync.Channel.release(move wch)
-        let wov = Mutex.new(Overflow {})
-        defer { let _ = Mutex.into_inner(move wov) }
         let _ = wch.send(Note.Web(Exchange { method: "GET", target: "/w", status: 200 }))
         std.sync.Channel.close(wch)
         let write_err_rec = provide { FailSpillOrWrite(false, true) } {
-            record_session_with_spool_cap(RecorderPlan { log: wpath.clone() }, wlog, wch, wov, SPOOL_MEM_CAP)
+            record_session_with_spool_cap(RecorderPlan { log: wpath.clone() }, wlog, wch, SPOOL_MEM_CAP)
         }
         assert write_err_rec.lost() && write_err_rec.write_failed
     }
 }
 
-test "contradictory CLI target combinations fail with exit 2" {
-    provide { std.sys.Host } {
+test "contradictory CLI target combinations fail with exit 2 including under BPROXY_OFF=1" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PipeSys, tls.Disabled } {
         let refused = false
         let a1 = Args.parse(["--upstream", "http://127.0.0.1:9999", "--replay", "tape.jsonl"], [
             "--listen", "--upstream", "--log", "--quota-out", "--account", "--provider", "--max-loops", "--loop-window", "--loop-status", "--replay",
@@ -1238,5 +1298,17 @@ test "contradictory CLI target combinations fail with exit 2" {
         let a3 = Args.parse(["--replay", "tape.jsonl", "--"], ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], ["--strict-replay"])?
         let r3 = try mcp_plan(a3)
         assert r3 is .Err(Trouble { why, exit }) && exit == 2 && why.contains("--replay")
+
+        // BPROXY_OFF=1 must still validate CLI conflicts before exiting 78.
+        let off_http_conflict = try http_command(["--upstream", "http://127.0.0.1:1", "--replay", "tape.jsonl"], true, mut refused)
+        assert off_http_conflict is .Err(Trouble { why, exit }) && exit == 2 && why.contains("--upstream") && why.contains("--replay")
+        let off_mcp_bare_dash = try mcp_command(["--replay", "tape.jsonl", "--"], true, mut refused)
+        assert off_mcp_bare_dash is .Err(Trouble { why, exit }) && exit == 2 && why.contains("--replay")
+        let off_mcp_cmd_conflict = try mcp_command(["--replay", "tape.jsonl", "--", "cat"], true, mut refused)
+        assert off_mcp_cmd_conflict is .Err(Trouble { why, exit }) && exit == 2 && why.contains("--replay")
+
+        // Valid BPROXY_OFF=1 invocations still exit 78 cleanly.
+        assert http_command(["--upstream", "http://127.0.0.1:1"], true, mut refused)? == 78
+        assert mcp_command(["--replay", "tape.jsonl"], true, mut refused)? == 78
     }
 }
