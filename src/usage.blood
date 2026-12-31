@@ -93,8 +93,8 @@ priv fn Reader.end_line(mut r: Reader, now_ns: u64) {
     if std.bytes.starts_with(d, "data:") {
         // Most events are plain text after the first one. They need no parser.
         let counts = holds(d, "\"usage") || holds(d, "\"error")
-        if !r.tool && (holds(d, "tool_use") || holds(d, "tool_calls") || holds(d, "function_call")) { r.tool = true }
-        if counts || r.first_token_ns == 0 || r.model.is_empty() {
+        let tool_hint = !r.tool && may_mention_tool(d)
+        if counts || tool_hint || r.first_token_ns == 0 || r.model.is_empty() {
             // A cut or damaged event tells nothing and harms nothing.
             tolerate(try r.event(d[5..], now_ns))
         }
@@ -126,6 +126,7 @@ priv fn Reader.event(mut r: Reader, d: [u8], now_ns: u64) fails { std.json.Bad }
     if from >= d.len() || d[from] != '{' { return }
     let root = std.json.Cursor.new(d[from..])
     r.document(root)?
+    if !r.tool && object_asks_for_tool(root)? { r.tool = true }
     if r.first_token_ns == 0 && has_output(root)? { r.first_token_ns = now_ns }
 }
 
@@ -159,9 +160,134 @@ priv fn error_name(e: std.json.Cursor) -> str fails { std.json.Bad } {
 
 pub fn clip(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { s[0..s.floor_char_boundary(most)].clone() } }
 
+priv fn may_mention_tool(d: [u8]) -> bool {
+    holds(d, "tool_use") || holds(d, "tool_calls") || holds(d, "function_call")
+        || holds(d, "custom_tool_call") || holds(d, "mcp_call")
+        || holds(d, "functionCall") || holds(d, "\\u")
+}
+
+priv fn field_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return "" }
+    if v.kind()? != .Str { return "" }
+    v.as_str()?
+}
+
+priv fn non_empty_array(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return false }
+    if v.kind()? != .Array { return false }
+    let arr = v
+    arr.next_elem()?.is_some()
+}
+
+priv fn has_object_field(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return false }
+    v.kind()? == .Object
+}
+
+priv fn is_anthropic_tool_type(t: str) -> bool { t == "tool_use" || t == "server_tool_use" }
+
+priv fn is_responses_tool_type(t: str) -> bool { t == "function_call" || t == "custom_tool_call" || t == "mcp_call" }
+
+/// Checks one provider response document (Anthropic, OpenAI Chat, OpenAI Responses, or Gemini) for real tool calls.
+priv fn doc_asks_for_tool(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if field_str(c, "stop_reason")? == "tool_use" { return true }
+    if c.opt_field("content")? is .Some(content) && content.kind()? == .Array {
+        let arr = content
+        while arr.next_elem()? is .Some(block) {
+            if block.kind()? == .Object && is_anthropic_tool_type(field_str(block, "type")?) { return true }
+        }
+    }
+    if c.opt_field("choices")? is .Some(choices) && choices.kind()? == .Array {
+        let arr = choices
+        while arr.next_elem()? is .Some(choice) {
+            if choice.kind()? != .Object { continue }
+            let finish = field_str(choice, "finish_reason")?
+            if finish == "tool_calls" || finish == "function_call" { return true }
+            for key in ["message", "delta"] {
+                if choice.opt_field(key)? is .Some(m) && m.kind()? == .Object {
+                    if non_empty_array(m, "tool_calls")? || has_object_field(m, "function_call")? { return true }
+                }
+            }
+        }
+    }
+    if c.opt_field("output")? is .Some(output) && output.kind()? == .Array {
+        let arr = output
+        while arr.next_elem()? is .Some(item) {
+            if item.kind()? == .Object && is_responses_tool_type(field_str(item, "type")?) { return true }
+        }
+    }
+    if c.opt_field("candidates")? is .Some(cands) && cands.kind()? == .Array {
+        let arr = cands
+        while arr.next_elem()? is .Some(cand) {
+            if cand.kind()? != .Object { continue }
+            let .Some(content) = cand.opt_field("content")? else { continue }
+            if content.kind()? != .Object { continue }
+            let .Some(parts) = content.opt_field("parts")? else { continue }
+            if parts.kind()? != .Array { continue }
+            let list = parts
+            while list.next_elem()? is .Some(part) {
+                if part.kind()? == .Object && has_object_field(part, "functionCall")? { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Checks a whole JSON response object or one SSE JSON event object for a structural tool invocation.
+priv fn object_asks_for_tool(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if doc_asks_for_tool(root)? { return true }
+    let kind = field_str(root, "type")?
+    if kind == "content_block_start" {
+        if root.opt_field("content_block")? is .Some(block) && block.kind()? == .Object && is_anthropic_tool_type(field_str(block, "type")?) {
+            return true
+        }
+    } else if kind == "message_delta" {
+        if root.opt_field("delta")? is .Some(delta) && delta.kind()? == .Object && field_str(delta, "stop_reason")? == "tool_use" {
+            return true
+        }
+    } else if kind == "message_start" {
+        if root.opt_field("message")? is .Some(msg) && msg.kind()? == .Object && doc_asks_for_tool(msg)? { return true }
+    } else if kind == "response.output_item.added" || kind == "response.output_item.done" {
+        if root.opt_field("item")? is .Some(item) && item.kind()? == .Object && is_responses_tool_type(field_str(item, "type")?) {
+            return true
+        }
+    }
+    if root.opt_field("response")? is .Some(resp) && resp.kind()? == .Object && doc_asks_for_tool(resp)? { return true }
+    false
+}
+
+priv fn json_asks_for_tool(d: [u8]) -> bool {
+    if !may_mention_tool(d) { return false }
+    let from = std.json.skip_ws(d, 0)
+    if from >= d.len() { return false }
+    if d[from] == '{' {
+        return try { object_asks_for_tool(std.json.Cursor.new(d[from..]))? } catch { std.json.Bad { .. } => false }
+    }
+    if d[from] == '[' {
+        return try {
+            let arr = std.json.Cursor.new(d[from..])
+            while arr.next_elem()? is .Some(elem) {
+                if elem.kind()? == .Object && object_asks_for_tool(elem)? { return true }
+            }
+            false
+        } catch { std.json.Bad { .. } => false }
+    }
+    false
+}
+
 pub fn body_asks_for_tool(d: [u8], events: bool) -> bool {
-    if events { holds(d, "tool_use") || holds(d, "tool_calls") || holds(d, "function_call") }
-    else { holds(d, "tool_use") || holds(d, "\"tool_calls\"") || holds(d, "function_call") }
+    if !events { return json_asks_for_tool(d) }
+    if !may_mention_tool(d) { return false }
+    let at: u64 = 0
+    while at < d.len() {
+        let nl = std.bytes.find_byte(d, at, d.len(), '\n')
+        let stop = if nl > at && d[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = d[at..stop]
+        if std.bytes.starts_with(line, "data:") && json_asks_for_tool(line[5..]) { return true }
+        if nl == d.len() { break }
+        at = nl + 1
+    }
+    false
 }
 
 /// The body is over. A whole answer is read now, if it was small enough to keep.

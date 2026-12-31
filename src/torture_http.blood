@@ -831,7 +831,41 @@ priv fn replay_loop_run(l: Lab, args: Vec<str>, count: u64) -> (Vec<Reply>, Ran)
     (replies?, ended)
 }
 
+priv fn check_replay_tool_detection(l: Lab) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Process, std.sys.Env } fails { Flaw } {
+    let key = "04f72bb34c0721ebc69a1484265fd9917a9ddbb3337ac7b2cca015f410f5cdfd"
+    // Exact Astra prose.jsonl repro: two identical 200 OK entries whose body mentions "function_call" in prose.
+    let prose = l.path("prose.jsonl")
+    let prose_row = "{\"kind\":\"http\",\"method\":\"POST\",\"target\":\"/fail\",\"key\":\"$key\",\"status\":200,\"body\":\"{\\\"message\\\":\\\"The function_call field is optional.\\\"}\",\"ok\":true}\n"
+    try { std.sys.Fs.write_atomic(prose, "$prose_row$prose_row")? } catch { e => fail flaw_io("cannot write prose.jsonl", e) }
+    for strict in [false, true] {
+        let args: Vec<str> = if strict { ["--replay", prose.clone(), "--strict-replay", "--max-loops", "1"] } else { ["--replay", prose.clone(), "--max-loops", "1"] }
+        let (rep, ended) = replay_loop_run(l, args, 2)?
+        same_count("prose replay #1 (strict=$strict)", rep[0].status, 200)?
+        same_count("prose replay #2 (strict=$strict)", rep[1].status, 200)?
+        need(ended.code() == 0, "prose replay (strict=$strict) exited ${ended.code()}: ${ended.err}")?
+    }
+
+    // Structural positive controls across all four providers still trip 508 tool_loop when repeated.
+    let cases = [
+        ("anthropic", "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ls\",\"input\":{}}]}"),
+        ("openai_chat", "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]}}]}"),
+        ("openai_responses", "{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"ls\",\"arguments\":\"{}\"}]}"),
+        ("gemini", "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}]}}]}"),
+    ]
+    for (label, body) in cases {
+        let tape = l.path("tool_$label.jsonl")
+        let rec = Record { kind: "http", method: "POST", target: "/fail", key: key.clone(), status: 200, ok: true, body: .Some(body.clone()) }
+        try { std.sys.Fs.write_atomic(tape, record_line(rec).view_of())? } catch { e => fail flaw_io("cannot write $label tape", e) }
+        let (rep, ended) = replay_loop_run(l, ["--replay", tape.clone(), "--strict-replay", "--max-loops", "1"], 2)?
+        same_count("$label replay #1", rep[0].status, 200)?
+        same_count("$label replay #2 tripped", rep[1].status, 508)?
+        need(rep[1].text().contains("\"loop_detected\"") && rep[1].text().contains("\"tool_loop\""), "$label 508 body wrong: ${rep[1].text()}")?
+        need(ended.code() == 0, "$label strict replay exited ${ended.code()}: ${ended.err}")?
+    }
+}
+
 pub fn check_replay_breaker_and_stats(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
+    check_replay_tool_detection(l)?
     let mini = l.path("mini.jsonl")
     let mini_row = "{\"kind\":\"http\",\"method\":\"POST\",\"target\":\"/fail\",\"key\":\"04f72bb34c0721ebc69a1484265fd9917a9ddbb3337ac7b2cca015f410f5cdfd\",\"status\":500,\"body\":\"failed\",\"ok\":false}\n"
     try { std.sys.Fs.write_atomic(mini, mini_row)? } catch { e => fail flaw_io("cannot write mini.jsonl", e) }

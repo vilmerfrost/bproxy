@@ -705,3 +705,86 @@ test "incomplete JSONL objects count as bad_lines while local 400/503 and hangup
         assert cassette_key("POST", "/fail", "same") == "04f72bb34c0721ebc69a1484265fd9917a9ddbb3337ac7b2cca015f410f5cdfd"
     }
 }
+
+test "body_asks_for_tool detects structural tool calls and ignores prose" {
+    // Prose and negative controls must never trigger tool detection (non-streaming and SSE).
+    for prose in [
+        "{\"message\":\"The function_call field is optional.\"}",
+        "{\"text\":\"tool_use and tool_calls docs\"}",
+        "{\"content\":[{\"type\":\"text\",\"text\":\"stop_reason: tool_use, function_call, custom_tool_call, mcp_call, functionCall\"}]}",
+        "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"tool_use\"}]}",
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Use tool_calls or function_call\",\"tool_calls\":[],\"function_call\":null},\"finish_reason\":\"stop\"}]}",
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"function_call\":\"not_an_object\"},\"finish_reason\":\"stop\"}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"function_call\",\"tool_calls\":[]},\"finish_reason\":null}]}",
+        "{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"function_call mcp_call\"}]}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"functionCall\"},{\"functionCall\":null},{\"functionCall\":\"str\"}]}}]}",
+        "{\"message\":\"The function_\\u0063all field is optional.\"}",
+        "plain text mentioning tool_use tool_calls function_call functionCall",
+        "",
+        "[]",
+        "{\"broken\":",
+    ] {
+        assert !body_asks_for_tool(prose, false)
+        let r = Reader.new(false, 4096)
+        r.feed(prose, 1)
+        r.end(2)
+        assert !r.tool
+    }
+
+    // SSE prose must never trigger tool detection.
+    for sse_prose in [
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"The function_call field is optional.\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"tool_use and tool_calls docs\",\"tool_calls\":[]},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"functionCall is optional\"}]}}]}\n\n",
+        "data: The function_call field is optional.\n\n",
+    ] {
+        assert !body_asks_for_tool(sse_prose, true)
+        let r = Reader.new(true, 4096)
+        r.feed(sse_prose, 1)
+        r.end(2)
+        assert !r.tool
+    }
+
+    // Structural positive controls (non-streaming).
+    for real_call in [
+        "{\"stop_reason\":\"tool_use\",\"content\":[]}",
+        "{\"stop_\\u0072eason\":\"tool_\\u0075se\"}",
+        "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ls\",\"input\":{}}]}",
+        "{\"content\":[{\"type\":\"server_tool_use\",\"id\":\"s1\",\"name\":\"web_search\",\"input\":{}}]}",
+        "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\"}}]}",
+        "{\"choices\":[{\"finish_reason\":\"function_call\",\"message\":{\"role\":\"assistant\"}}]}",
+        "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]}}]}",
+        "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"function_call\":{\"name\":\"ls\",\"arguments\":\"{}\"}} }]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"ls\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}",
+        "{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"ls\",\"arguments\":\"{}\"}]}",
+        "{\"output\":[{\"type\":\"custom_tool_call\",\"call_id\":\"c2\",\"name\":\"patch\",\"input\":\"...\"}]}",
+        "{\"output\":[{\"type\":\"mcp_call\",\"id\":\"m1\",\"name\":\"search\",\"arguments\":\"{}\"}]}",
+        "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}]}}]}",
+        "[{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}]}}]}]",
+    ] {
+        assert body_asks_for_tool(real_call, false)
+        let r = Reader.new(false, 4096)
+        r.feed(real_call, 1)
+        r.end(2)
+        assert r.tool
+    }
+
+    // Structural positive controls (SSE streaming).
+    for sse_call in [
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ls\",\"input\":{}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"s1\",\"name\":\"search\",\"input\":{}}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"ls\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"f1\",\"name\":\"ls\",\"arguments\":\"\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"mcp_call\",\"id\":\"m1\",\"name\":\"search\",\"arguments\":\"{}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"custom_tool_call\",\"name\":\"patch\",\"input\":\"x\"}]}}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}]}}]}\n\n",
+    ] {
+        assert body_asks_for_tool(sse_call, true)
+        let r = Reader.new(true, 4096)
+        r.feed(sse_call, 1)
+        r.end(2)
+        assert r.tool
+    }
+}
