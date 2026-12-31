@@ -2,7 +2,7 @@ namespace bproxy
 
 // `bproxy stats` and `bproxy inspect`: what a log says, short enough for an agent to read.
 
-/// Unknown fields are skipped in place. Body and header sizes do not affect decoding allocations.
+/// Summary metadata of one log record, projected from a validated `Record` so reports never retain bodies.
 @derive(std.Json)
 pub struct RecordMeta {
     pub kind: str = "",
@@ -248,19 +248,41 @@ pub fn line_text(l: Line) -> str {
     clean.into_str_lossy()
 }
 
-pub fn stats_of(path: str) -> Stats needs { std.sys.Fs } fails { Trouble } {
-    let c = Counter.new()
-    let bad = read_meta(path) { r, _ => c.add(r); Row.Next }?
-    c.sum(bad)
+priv fn meta_of(r: Record) -> RecordMeta {
+    RecordMeta {
+        kind: r.kind.clone(),
+        ts: r.ts.clone(),
+        ts_ms: r.ts_ms,
+        method: r.method.clone(),
+        target: r.target.clone(),
+        provider: r.provider.clone(),
+        model: r.model.clone(),
+        tool: r.tool.clone(),
+        status: r.status,
+        ok: r.ok,
+        error: r.error.clone(),
+        stream: r.stream,
+        ttft_ms: r.ttft_ms,
+        elapsed_ms: r.elapsed_ms,
+        overhead_us: r.overhead_us,
+        req_bytes: r.req_bytes,
+        res_bytes: r.res_bytes,
+        input_tokens: r.input_tokens,
+        output_tokens: r.output_tokens,
+        cached_tokens: r.cached_tokens,
+        cache_write_tokens: r.cache_write_tokens,
+        total_tokens: r.total_tokens,
+        loop_tripped: r.loop_tripped,
+        replayed: r.replayed,
+        redacted: r.redacted,
+        from: r.from.clone(),
+    }
 }
 
-fn read_meta(path: str, each: (RecordMeta, [u8]) -> Row) -> u64 needs { std.sys.Fs } fails { Trouble } {
-    read_lines(path) { line =>
-        match try std.json.decode_bytes<RecordMeta>(line) {
-            .Ok(r) if valid_log_record(line, r.kind, r.method, r.status, r.error, r.from, r.tool, r.loop_tripped) => each(r, line),
-            .Ok(_) | .Err(_) => Row.Bad,
-        }
-    }?
+pub fn stats_of(path: str) -> Stats needs { std.sys.Fs } fails { Trouble } {
+    let c = Counter.new()
+    let bad = read_records(path) { r => c.add(meta_of(r)); Row.Next }?
+    c.sum(bad)
 }
 
 pub struct Filter { pub tool: str = "", pub loops: bool = false, pub errors: bool = false }
@@ -274,10 +296,11 @@ fn Filter.accepts(f: Filter, r: RecordMeta) -> bool {
 pub fn inspect(path: str, limit: u64, filter: Filter) -> Vec<Line> needs { std.sys.Fs } fails { Trouble } {
     let lines: Vec<Line> = []
     let n: u64 = 0
-    let _ = read_meta(path) { r, _ =>
+    let _ = read_records(path) { r =>
         n += 1
-        if filter.accepts(r) {
-            lines.push(line_of(n, r))
+        let meta = meta_of(r)
+        if filter.accepts(meta) {
+            lines.push(line_of(n, meta))
             if lines.len() >= limit * 2 { lines = lines.slice(lines.len() - limit, lines.len()) }
         }
         Row.Next
@@ -321,19 +344,20 @@ fn preview_headers(headers: Vec<Header>, mut omitted: u64) -> Vec<Header> {
 pub fn inspect_one(path: str, n: u64, filter: Filter) -> Detail needs { std.sys.Fs } fails { Trouble } {
     let seen: u64 = 0
     let result: Option<Detail> = .None
-    let _ = read_meta(path) { meta, line =>
+    let _ = read_records(path) { r =>
         seen += 1
         if seen != n { Row.Next } else {
-            if filter.accepts(meta) && (try std.json.decode_bytes<Record>(line)) is .Ok(r) {
-                let d = Detail { n, metadata: meta.clone(), body_omitted: clip(clean_text(r.body_omitted), 200) }
-                d.metadata.target = clip(clean_text(meta.target), 256)
-                d.metadata.error = clip(clean_text(meta.error), 512)
-                d.metadata.tool = clip(clean_text(meta.tool), 128)
-                d.metadata.model = clip(clean_text(meta.model), 128)
-                d.metadata.method = clip(clean_text(meta.method), 128)
-                d.metadata.provider = clip(clean_text(meta.provider), 128)
-                d.metadata.ts = clip(clean_text(meta.ts), 64)
-                d.metadata.from = clip(clean_text(meta.from), 64)
+            let meta = meta_of(r)
+            if filter.accepts(meta) {
+                let d = Detail { n, metadata: move meta, body_omitted: clip(clean_text(r.body_omitted), 200) }
+                d.metadata.target = clip(clean_text(d.metadata.target), 256)
+                d.metadata.error = clip(clean_text(d.metadata.error), 512)
+                d.metadata.tool = clip(clean_text(d.metadata.tool), 128)
+                d.metadata.model = clip(clean_text(d.metadata.model), 128)
+                d.metadata.method = clip(clean_text(d.metadata.method), 128)
+                d.metadata.provider = clip(clean_text(d.metadata.provider), 128)
+                d.metadata.ts = clip(clean_text(d.metadata.ts), 64)
+                d.metadata.from = clip(clean_text(d.metadata.from), 64)
                 d.headers = preview_headers(r.headers, mut d.headers_omitted)
                 d.ratelimit = preview_headers(r.ratelimit, mut d.headers_omitted)
                 if r.body is .Some(body) { d.body = .Some(preview(body, r.stream, mut d.body_truncated)) }

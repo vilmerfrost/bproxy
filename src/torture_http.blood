@@ -1030,6 +1030,67 @@ priv fn check_strict_method_stats(l: Lab) needs { std.sys.Fs, std.sys.Process, s
     same_count("valid refusals inspect count", ok_rows.len(), 4)?
 }
 
+priv fn check_record_field_type_parity(l: Lab) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Flaw } {
+    for (name, line) in [
+        ("http_key_int", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"key\":1}\n"),
+        ("http_v_str", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"v\":\"1\"}\n"),
+        ("http_body_omitted_int", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"body_omitted\":42}\n"),
+        ("http_stream_str", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"stream\":\"yes\"}\n"),
+        ("http_tokens_str", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"input_tokens\":\"10\"}\n"),
+        ("http_headers_str", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"headers\":\"bad\"}\n"),
+    ] {
+        let path = l.path("$name.jsonl")
+        try { std.sys.Fs.write_atomic(path, line)? } catch { e => fail flaw_io("cannot write $name.jsonl", e) }
+        let s = decode_stats(l, path)?
+        same("$name stats", "${s.calls} ${s.errors} ${s.bad_lines}", "0 0 1")?
+        let insp = l.run(["inspect", path.clone(), "--json"], "", [])?
+        same_count("$name inspect exit", insp.code(), 0)?
+        same("$name inspect", insp.out.trim(), "[]")?
+        let rec1 = l.run(["inspect", path.clone(), "--record", "1", "--json"], "", [])?
+        same_count("$name inspect --record 1 rejected", rec1.code(), 1)?
+        for strict in [false, true] {
+            let args: Vec<str> = if strict { ["http", "--listen", "127.0.0.1:0", "--replay", path.clone(), "--strict-replay"] } else { ["http", "--listen", "127.0.0.1:0", "--replay", path.clone()] }
+            let rep = l.run(args, "", [])?
+            same_count("$name http replay (strict=$strict) rejected", rep.code(), 1)?
+        }
+    }
+
+    for (name, line) in [
+        ("mcp_key_int", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"key\":1}\n"),
+        ("mcp_v_str", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"v\":\"1\"}\n"),
+        ("mcp_body_omitted_int", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"body_omitted\":42}\n"),
+        ("mcp_headers_str", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"headers\":\"bad\"}\n"),
+        ("mcp_client_req_int", "{\"kind\":\"mcp\",\"from\":\"client\",\"method\":\"notifications/initialized\",\"request\":42}\n"),
+    ] {
+        let path = l.path("$name.jsonl")
+        try { std.sys.Fs.write_atomic(path, line)? } catch { e => fail flaw_io("cannot write $name.jsonl", e) }
+        let s = decode_stats(l, path)?
+        same("$name stats", "${s.calls} ${s.mcp_calls} ${s.messages} ${s.bad_lines}", "0 0 0 1")?
+        let insp = l.run(["inspect", path.clone(), "--json"], "", [])?
+        same_count("$name inspect exit", insp.code(), 0)?
+        same("$name inspect", insp.out.trim(), "[]")?
+        for strict in [false, true] {
+            let args: Vec<str> = if strict { ["mcp", "--replay", path.clone(), "--strict-replay"] } else { ["mcp", "--replay", path.clone()] }
+            let rep = l.run(args, "", [])?
+            same_count("$name mcp replay (strict=$strict) rejected", rep.code(), 1)?
+        }
+    }
+
+    // Valid MCP tape works consistently across stats, inspect, inspect --record, and mcp --replay --strict-replay.
+    let mcp_tape = l.path("mcp_parity_ok.jsonl")
+    let live_mcp = l.run(["mcp", "--log", mcp_tape.clone(), "--", l.program.clone(), "mock-mcp"], script([call(1, "echo", "{\"k\":1}")], false).view_of(), [])?
+    need(live_mcp.code() == 0, "live MCP echo exited ${live_mcp.code()}")?
+    let sm = decode_stats(l, mcp_tape)?
+    same("valid mcp tape stats", "${sm.calls} ${sm.mcp_calls} ${sm.bad_lines}", "1 1 0")?
+    let im = l.run(["inspect", mcp_tape.clone(), "--json"], "", [])?
+    let im_rows = std.json.decode_bytes<Vec<Line>>(im.out) catch { _ => fail Flaw { why: "valid mcp inspect is no JSON" } }
+    same_count("valid mcp inspect count", im_rows.len(), 1)?
+    let dm = l.run(["inspect", mcp_tape.clone(), "--record", "1", "--json"], "", [])?
+    same_count("valid mcp inspect --record 1 exit", dm.code(), 0)?
+    let rep_mcp = l.run(["mcp", "--replay", mcp_tape.clone(), "--strict-replay"], script([call(1, "echo", "{\"k\":1}")], false).view_of(), [])?
+    same_count("valid mcp strict replay exit", rep_mcp.code(), 0)?
+}
+
 pub fn check_multiline_sse_and_methods(l: Lab, u: Upstream) -> str
     needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw }
 {
@@ -1045,5 +1106,6 @@ pub fn check_multiline_sse_and_methods(l: Lab, u: Upstream) -> str
     check_multiline_sse_case(l, u, "/v1/sse-1mib-plus1-lf", "tool_1mib_plus1_lf", false)?
     check_multiline_sse_case(l, u, "/v1/sse-1mib-plus1-crlf", "tool_1mib_plus1_crlf", false)?
     check_strict_method_stats(l)?
-    "WHATWG SSE (LF/CRLF/CR/chunk-split/BOM/1 MiB parity) matches across live/--replay/--strict-replay and HTTP JSONL validation is unified across stats/inspect/replay"
+    check_record_field_type_parity(l)?
+    "WHATWG SSE (LF/CRLF/CR/chunk-split/BOM/1 MiB parity) matches across live/--replay/--strict-replay and full Record JSONL validation is unified across stats/inspect/replay (HTTP+MCP)"
 }

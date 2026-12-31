@@ -24,36 +24,51 @@ priv fn has_int_field(line: [u8], key: str) -> bool {
     } catch { std.json.Bad { .. } => false }
 }
 
-/// Single shared record validator used by `stats`, `inspect`, and `Cassette.load`.
-fn valid_log_record(line: [u8], kind: str, method: str, status: u64, error: str, from: str, tool: str, loop_tripped: bool) -> bool {
-    if kind == "http" {
-        if !method.is_empty() && !is_http_token(method) { return false }
-        let has_error = !error.trim().is_empty()
-        if status >= 100 && status <= 599 {
-            return !method.is_empty() || (status >= 400 && has_error)
+/// Single shared semantic validator used by `decode_log_record`.
+priv fn valid_log_record(line: [u8], r: Record) -> bool {
+    if r.kind == "http" {
+        if !r.method.is_empty() && !is_http_token(r.method) { return false }
+        let has_error = !r.error.trim().is_empty()
+        if r.status >= 100 && r.status <= 599 {
+            return !r.method.is_empty() || (r.status >= 400 && has_error)
         }
-        return status == 0 && !method.is_empty() && has_error && has_int_field(line, "status")
+        return r.status == 0 && !r.method.is_empty() && has_error && has_int_field(line, "status")
     }
-    if kind == "mcp" {
-        if from == "exchange" {
-            return !method.is_empty() || !tool.is_empty() || !error.is_empty() || loop_tripped
+    if r.kind == "mcp" {
+        if r.from == "exchange" {
+            return !r.method.is_empty() || !r.tool.is_empty() || !r.error.is_empty() || r.loop_tripped
         }
-        if from == "client" || from == "server" {
-            return !method.is_empty() || !error.is_empty()
+        if r.from == "client" || r.from == "server" {
+            return !r.method.is_empty() || !r.error.is_empty()
         }
         return false
     }
     false
 }
 
-/// Hands every record of a log to `each`, in order. Answers how many lines were no records: a crash can cut the last one.
-pub fn read_log(path: str, each: (Record) -> ()) -> u64 needs { std.sys.Fs } fails { Trouble } {
+/// Decodes and validates one JSONL log line into a full `Record`.
+/// Shared by `stats`, `inspect`, `inspect_one`, `read_log`, and `Cassette.load` so every reader
+/// enforces identical schema, field types, and semantic rules.
+pub fn decode_log_record(line: [u8]) -> Option<Record> {
+    match try std.json.decode_bytes<Record>(line) {
+        .Ok(r) if valid_log_record(line, r) => .Some(move r),
+        .Ok(_) | .Err(_) => .None,
+    }
+}
+
+/// Streams decoded, validated records from `path`, letting the caller stop early without retaining prior lines.
+fn read_records(path: str, each: (Record) -> Row) -> u64 needs { std.sys.Fs } fails { Trouble } {
     read_lines(path) { line =>
-        match try std.json.decode_bytes<Record>(line) {
-            .Ok(r) if valid_log_record(line, r.kind, r.method, r.status, r.error, r.from, r.tool, r.loop_tripped) => { each(r); Row.Next },
-            .Ok(_) | .Err(_) => Row.Bad,
+        match decode_log_record(line) {
+            .Some(r) => each(r),
+            .None => Row.Bad,
         }
     }?
+}
+
+/// Hands every record of a log to `each`, in order. Answers how many lines were no records: a crash can cut the last one.
+pub fn read_log(path: str, each: (Record) -> ()) -> u64 needs { std.sys.Fs } fails { Trouble } {
+    read_records(path) { r => each(r); Row.Next }?
 }
 
 @derive(Copy)

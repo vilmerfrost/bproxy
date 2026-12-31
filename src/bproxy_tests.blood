@@ -1029,3 +1029,96 @@ test "top-level and torture-check help texts match the exact torture check count
     assert HELP.contains(want)
     assert HELP_TORTURE.contains(want)
 }
+
+test "decode_log_record enforces full Record field-type parity across stats, inspect, and Cassette.load" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-parity")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Malformed HTTP Record field types (including all 3 exact Astra repros) must be rejected identically everywhere.
+        for (name, line) in [
+            ("http_key_int", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"key\":1}\n"),
+            ("http_v_str", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"v\":\"1\"}\n"),
+            ("http_body_omitted_int", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"body_omitted\":42}\n"),
+            ("http_stream_str", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"stream\":\"yes\"}\n"),
+            ("http_tokens_str", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"input_tokens\":\"10\"}\n"),
+            ("http_headers_str", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"headers\":\"bad\"}\n"),
+            ("http_header_item", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"headers\":[{\"name\":1,\"value\":\"x\"}]}\n"),
+            ("http_ratelimit_int", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"ratelimit\":123}\n"),
+            ("http_request_int", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"request\":42}\n"),
+            ("http_body_int", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"body\":42}\n"),
+            ("http_body_b64_int", "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"body_base64\":42}\n"),
+        ] {
+            assert decode_log_record(line.trim()).is_none()
+            let p = tmp.join("$name.jsonl")?
+            std.sys.Fs.write_atomic(p, line)?
+            let s = stats_of(p)?
+            assert s.calls == 0 && s.http_calls == 0 && s.errors == 0 && s.bad_lines == 1
+            assert inspect(p, 20, Filter {})?.is_empty()
+            assert (try inspect_one(p, 1, Filter {})).is_err()
+            assert (try Cassette.load(p, "http", false)).is_err()
+            assert (try Cassette.load(p, "http", true)).is_err()
+        }
+
+        // Malformed MCP Record field types (exchange, client, server) must also be rejected identically everywhere.
+        for (name, line) in [
+            ("mcp_key_int", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"key\":1}\n"),
+            ("mcp_v_str", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"v\":\"1\"}\n"),
+            ("mcp_body_omitted_int", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"body_omitted\":42}\n"),
+            ("mcp_headers_str", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"headers\":\"bad\"}\n"),
+            ("mcp_body_int", "{\"kind\":\"mcp\",\"from\":\"exchange\",\"method\":\"tools/call\",\"body\":99}\n"),
+            ("mcp_client_req_int", "{\"kind\":\"mcp\",\"from\":\"client\",\"method\":\"notifications/initialized\",\"request\":42}\n"),
+            ("mcp_server_rl_str", "{\"kind\":\"mcp\",\"from\":\"server\",\"method\":\"notifications/progress\",\"ratelimit\":\"bad\"}\n"),
+        ] {
+            assert decode_log_record(line.trim()).is_none()
+            let p = tmp.join("$name.jsonl")?
+            std.sys.Fs.write_atomic(p, line)?
+            let s = stats_of(p)?
+            assert s.calls == 0 && s.mcp_calls == 0 && s.messages == 0 && s.errors == 0 && s.bad_lines == 1
+            assert inspect(p, 20, Filter {})?.is_empty()
+            assert (try inspect_one(p, 1, Filter {})).is_err()
+            assert (try Cassette.load(p, "mcp", false)).is_err()
+            assert (try Cassette.load(p, "mcp", true)).is_err()
+        }
+
+        // Leading malformed record is skipped consistently so the following valid record is #1 in inspect and inspect_one.
+        let mixed = tmp.join("mixed_http.jsonl")?
+        std.sys.Fs.write_atomic(
+            mixed,
+            "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"key\":1}\n{\"kind\":\"http\",\"method\":\"GET\",\"target\":\"/ok\",\"status\":200,\"ok\":true,\"key\":\"k_ok\",\"body\":\"hi\"}\n",
+        )?
+        let sm = stats_of(mixed)?
+        assert sm.calls == 1 && sm.http_calls == 1 && sm.bad_lines == 1
+        let im = inspect(mixed, 20, Filter {})?
+        assert im.len() == 1 && im[0].n == 1 && im[0].call == "GET /ok"
+        let d1 = inspect_one(mixed, 1, Filter {})?
+        assert d1.n == 1 && d1.metadata.target == "/ok" && d1.body == .Some("hi")
+        assert (try inspect_one(mixed, 2, Filter {})).is_err()
+        let cm_loose = Cassette.load(mixed, "http", false)?
+        assert cm_loose.takes.len() == 1 && cm_loose.takes[0].key == "k_ok"
+        assert (try Cassette.load(mixed, "http", true)).is_err()
+
+        // Valid MCP exchange + client/server notifications are accepted consistently everywhere.
+        let mcp_ok = tmp.join("valid_mcp.jsonl")?
+        let req_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{}}}"
+        let res_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong\"}]}}"
+        let mcp_rows = std.bytes.Bytes.new()
+        mcp_rows.push_bytes(record_line(rpc_record(RpcNote {
+            from: "client", method: "notifications/initialized", req_bytes: 40,
+        })).view_of())
+        mcp_rows.push_bytes(record_line(rpc_record(RpcNote {
+            from: "exchange", method: "tools/call", tool: "ping",
+            request: std.bytes.of_str(req_json), response: std.bytes.of_str(res_json),
+            req_bytes: req_json.len(), res_bytes: res_json.len(),
+        })).view_of())
+        std.sys.Fs.write_atomic(mcp_ok, mcp_rows.view_of())?
+        let smcp = stats_of(mcp_ok)?
+        assert smcp.calls == 1 && smcp.mcp_calls == 1 && smcp.messages == 1 && smcp.errors == 0 && smcp.bad_lines == 0
+        let imcp = inspect(mcp_ok, 20, Filter {})?
+        assert imcp.len() == 2 && imcp[1].tool == "ping"
+        let dmcp = inspect_one(mcp_ok, 2, Filter {})?
+        assert dmcp.metadata.kind == "mcp" && dmcp.metadata.from == "exchange" && dmcp.metadata.tool == "ping"
+        let cmcp = Cassette.load(mcp_ok, "mcp", true)?
+        assert cmcp.takes.len() == 2
+    }
+}
