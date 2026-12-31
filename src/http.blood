@@ -38,6 +38,8 @@ pub struct Desk {
     pub cassette: Mutex<Cassette>,
     pub replaying: bool,
     pub outbox: std.sync.Channel<Note>,
+    /// Spilled notes from non-blocking `report_nowait` when `outbox` is full under backpressure.
+    pub overflow: Mutex<Overflow>,
     /// Requests that are being answered, and connections that are open.
     pub busy: Atomic<u64>,
     pub open: Atomic<u64>,
@@ -442,9 +444,22 @@ priv fn Desk.report(desk: Desk, move x: Exchange) {
 }
 
 /// Non-blocking report for the accept loop (`503` connection limit), so disk stalls never block accepts.
+/// Spills into `desk.overflow` when the bounded channel is full, so burst rejections are not dropped.
 fn Desk.report_nowait(desk: Desk, move x: Exchange) {
     if desk.plan.recorder.is_idle() { return }
-    let _ = desk.outbox.try_send(Note.Web(move x))
+    match desk.outbox.try_send(Note.Web(move x)) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => {
+            desk.overflow.with { mut ov =>
+                match desk.outbox.try_send(move item) {
+                    .Ok(_) => {},
+                    .Err(.Full { item: spilled }) => push_overflow(mut ov, move spilled, OVERFLOW_CAP),
+                    .Err(.Closed { item: _ }) => {},
+                }
+            }
+        },
+        .Err(.Closed { item: _ }) => {},
+    }
 }
 
 priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, trip: Trip, mut x: Exchange) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

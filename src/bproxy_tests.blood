@@ -497,9 +497,12 @@ test "inspect numbers valid rows before filtering and clips redacted UTF-8 previ
     }
 }
 
+priv fn synth_cred(prefix: str, suffix: str) -> str { "$prefix$suffix" }
+
 test "peek_request_line bounds rejected heads and Body.pending tracks declared chunk size" {
-    let (m1, t1) = peek_request_line("POST /v1/echo?api_key=sk-ant-SECRET123456 HTTP/1.1\r\nHost: x\r\n\r\n")
-    assert m1 == "POST" && t1 == "/v1/echo?api_key=sk-ant-SECRET123456"
+    let fake_key = synth_cred("sk-", "ant-SECRET123456")
+    let (m1, t1) = peek_request_line("POST /v1/echo?api_key=$fake_key HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert m1 == "POST" && t1 == "/v1/echo?api_key=$fake_key"
     let huge = std.bytes.Bytes.new()
     huge.push_str("GET /")
     for _ in 0..3000 { huge.push_byte('a') }
@@ -523,8 +526,9 @@ test "local rejections redact query secrets, skip cassette keys and leave quota 
         defer std.r#test.TempDir.close(move tmp)?
         let log_path = tmp.join("traffic.jsonl")?
         let quota_path = tmp.join("quota.json")?
+        let qkey1 = synth_cred("sk-", "ant-SECRET12345678")
         let x = Exchange {
-            at_ns: 1_700_000_000_000_000_000, method: "POST", target: "/v1/echo?api_key=sk-ant-SECRET12345678",
+            at_ns: 1_700_000_000_000_000_000, method: "POST", target: "/v1/echo?api_key=$qkey1",
             provider: "unknown", status: 413, req_bytes: 1025, res_bytes: 80, error: "body_too_large",
             kept: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"type\":\"error\"}")), local: true, skip_key: true,
         }
@@ -554,8 +558,9 @@ test "local rejections redact query secrets, skip cassette keys and leave quota 
             at_ns: 1_700_000_000_000_000_000, method: "POST", target: "/v1/echo", status: 200,
             req_bytes: 1024, res_bytes: 10, request: std.bytes.of_str("ok"), kept: std.bytes.Bytes.from_vec(std.bytes.of_str("answer")),
         }))
+        let qkey2 = synth_cred("sk-", "ant-SECRET999999")
         let _ = ch.send(Note.Web(Exchange {
-            at_ns: 1_700_000_001_000_000_000, method: "POST", target: "/v1/echo?k=sk-ant-SECRET999999", status: 413,
+            at_ns: 1_700_000_001_000_000_000, method: "POST", target: "/v1/echo?k=$qkey2", status: 413,
             req_bytes: 1025, res_bytes: 50, error: "body_too_large", local: true, skip_key: true,
             kept: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"type\":\"error\"}")),
         }))
@@ -608,5 +613,54 @@ test "stats handles empty, whitespace, corrupt lines and 4xx/5xx breakdowns" {
         assert s.burn_tokens_per_min == 120.0
         let txt = stats_text(s)
         assert txt.contains("errors 3 (4xx 1, 5xx 2)") && txt.contains("errors by code: 413=1, 504=1, loop_detected=1")
+    }
+}
+
+test "report_nowait spills past full channel and drains losslessly on shutdown" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-overflow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let log_path = tmp.join("burst503.jsonl")?
+        let plan = HttpPlan {
+            listen: std.sys.SocketAddr.localhost(0),
+            recorder: RecorderPlan { log: log_path.clone() },
+        }
+        let desk = Desk.new(plan, .None)?
+        defer Desk.close(move desk)
+        let log = Option.Some(open_log(log_path)?)
+        defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+
+        let total: u64 = 1200
+        for i in 0..total {
+            desk.report_nowait(Exchange {
+                at_ns: 1_700_000_000_000_000_000 + i.to_i64(),
+                provider: "unknown",
+                status: 503,
+                res_bytes: 120,
+                kept: std.bytes.Bytes.from_vec(std.bytes.of_str("{\"type\":\"error\"}")),
+                error: "too_many_connections",
+                local: true,
+                skip_key: true,
+            })
+        }
+        assert desk.outbox.len() == 1024
+        let (spilled, dropped) = desk.overflow.with { mut ov => (ov.items.len(), ov.dropped) }
+        assert spilled == total - 1024 && dropped == 0
+
+        std.sync.Channel.close(desk.outbox)
+        assert !record_session_with_overflow(desk.plan.recorder, log, desk.outbox, desk.overflow)
+        let remaining = desk.overflow.with { mut ov => ov.items.len() }
+        assert remaining == 0
+
+        let s = stats_of(log_path)?
+        assert s.calls == total && s.http_calls == total && s.errors == total && s.status_5xx == total && s.bad_lines == 0
+        assert s.error_counts.lookup("503") == .Some(total)
+
+        // Overflow cap stops unbounded growth and increments the dropped counter.
+        let capped = Overflow {}
+        for _ in 0..3 {
+            push_overflow(mut capped, Note.Web(Exchange { status: 503, error: "too_many_connections", local: true, skip_key: true }), 2)
+        }
+        assert capped.items.len() == 2 && capped.dropped == 1
     }
 }

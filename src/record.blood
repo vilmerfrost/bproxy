@@ -240,51 +240,142 @@ pub fn open_log(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
     } catch { e => fail io_trouble("cannot open the log", e) }
 }
 
-/// Writes notes until the channel is closed and empty. A disk that fails is reported once; the proxy goes on.
-// Only a withheld body counts as a refusal. Routine redaction still records a body.
-fn record_session(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>) -> bool
+/// Maximum records buffered in memory when `report_nowait` spills past the bounded channel.
+pub const OVERFLOW_CAP: u64 = 65_536
+
+pub struct Overflow {
+    pub items: Vec<Note> = [],
+    pub dropped: u64 = 0,
+}
+
+fn push_overflow(mut ov: Overflow, move item: Note, cap: u64) {
+    if ov.items.len() < cap { ov.items.push(move item) }
+    else { ov.dropped += 1 }
+}
+
+priv fn drain_overflow(overflow: Mutex<Overflow>) -> (Vec<Note>, u64) {
+    overflow.with { mut ov => (std.mem.replace(mut ov.items, []), ov.dropped) }
+}
+
+priv struct RecorderState {
+    quota: Quota,
+    refused: bool = false,
+    pending: bool = false,
+    told: bool = false,
+    warned_dropped: u64 = 0,
+}
+
+priv fn report_overflow_drops(dropped: u64, mut state: RecorderState) needs { std.sys.Stdio } {
+    if dropped <= state.warned_dropped { return }
+    let delta = dropped - state.warned_dropped
+    state.warned_dropped = dropped
+    std.sys.Stdio.eprintln("bproxy: recorder overflow buffer full ($OVERFLOW_CAP); dropped $delta records (total dropped: $dropped)")
+}
+
+priv fn record_note(plan: RecorderPlan, log: Option<std.os.Fd>, move note: Note, flush_quota: bool, mut state: RecorderState)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
-    let refused = false
-    let quota = Quota.new(plan.account)
-    let pending = false
-    let told = false
+    // Log-only runs must not accumulate quota history. Quota-only runs need no
+    // cassette key, body cleaning or serialized log record.
+    let record: Option<Record> = match move note {
+        .Web(x) => {
+            if !plan.quota_out.is_empty() && !x.replayed && !x.tripped && !x.local {
+                state.quota.note(x.provider, x.status, x.headers, x.tokens.total(), std.time.wall_ns())
+                state.pending = true
+            }
+            if log.is_some() { .Some(web_record(move x, plan.requests)) } else { .None }
+        },
+        .Rpc(x) => .Some(rpc_record(move x)),
+    }
+    if record is .Some(r) && r.redacted && r.body_omitted == SECRET_OMISSION { state.refused = true }
+    let failed: Option<std.sys.IoError> = .None
+    // Commit the quota snapshot before the final log line of a batch so readers waiting on the log see it.
+    if state.pending && flush_quota {
+        let qerr: Option<std.sys.IoError> = try {
+            write_private(plan.quota_out, "${std.json.encode(state.quota.snapshot(std.time.wall_ns()))}\n")?
+            state.pending = false
+            .None
+        } catch { e => .Some(e) }
+        if qerr.is_some() { failed = qerr }
+    }
+    if log is .Some(fd) && record is .Some(r) {
+        let lerr: Option<std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, record_line(r).view_of())?
+            .None
+        } catch { e => .Some(e) }
+        if lerr.is_some() && failed.is_none() { failed = lerr }
+    }
+    if failed is .Some(e) && !state.told {
+        state.told = true
+        std.sys.Stdio.eprintln("bproxy: ${io_trouble("the recorder cannot write", e).why}")
+    }
+}
+
+/// Writes notes from both the bounded channel and its overflow buffer until the channel is closed
+/// and both queues are empty. A disk that fails is reported once; the proxy goes on.
+// Only a withheld body counts as a refusal. Routine redaction still records a body.
+fn record_session_with_overflow(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>, overflow: Mutex<Overflow>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let state = RecorderState { quota: Quota.new(plan.account) }
     while true {
+        let got = inbox.try_recv()
+        if got is .Err(.Closed) { break }
+        if got.is_ok() {
+            let .Ok(note) = move got else { continue }
+            let flush = inbox.len() == 0 && (plan.quota_out.is_empty() || overflow.with { mut ov => ov.items.is_empty() })
+            record_note(plan, log, move note, flush, mut state)
+            continue
+        }
+        let (extra, dropped) = drain_overflow(overflow)
+        report_overflow_drops(dropped, mut state)
+        if !extra.is_empty() {
+            let total = extra.len()
+            let idx: u64 = 0
+            for note in move extra {
+                idx += 1
+                let flush = idx == total && inbox.len() == 0
+                record_note(plan, log, move note, flush, mut state)
+            }
+            continue
+        }
+        // Overflow was checked empty after inbox was observed empty. Any concurrent report_nowait
+        // that pushes to overflow must first observe inbox full under the overflow mutex, so recv
+        // cannot block forever while overflow holds an item.
         let note = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-        // Log-only runs must not accumulate quota history. Quota-only runs need no
-        // cassette key, body cleaning or serialized log record.
-        let record: Option<Record> = match move note {
-            .Web(x) => {
-                if !plan.quota_out.is_empty() && !x.replayed && !x.tripped && !x.local {
-                    quota.note(x.provider, x.status, x.headers, x.tokens.total(), std.time.wall_ns())
-                    pending = true
-                }
-                if log.is_some() { .Some(web_record(move x, plan.requests)) } else { .None }
-            },
-            .Rpc(x) => .Some(rpc_record(move x)),
+        let flush = inbox.len() == 0 && (plan.quota_out.is_empty() || overflow.with { mut ov => ov.items.is_empty() })
+        record_note(plan, log, move note, flush, mut state)
+    }
+    while true {
+        let (extra, dropped) = drain_overflow(overflow)
+        report_overflow_drops(dropped, mut state)
+        if extra.is_empty() { break }
+        let total = extra.len()
+        let idx: u64 = 0
+        for note in move extra {
+            idx += 1
+            record_note(plan, log, move note, idx == total, mut state)
         }
-        if record is .Some(r) && r.redacted && r.body_omitted == SECRET_OMISSION { refused = true }
-        let failed: Option<std.sys.IoError> = .None
-        // Commit the quota snapshot before the final log line of a batch so readers waiting on the log see it.
-        if pending && inbox.len() == 0 {
-            let qerr: Option<std.sys.IoError> = try {
-                write_private(plan.quota_out, "${std.json.encode(quota.snapshot(std.time.wall_ns()))}\n")?
-                pending = false
-                .None
-            } catch { e => .Some(e) }
-            if qerr.is_some() { failed = qerr }
-        }
-        if log is .Some(fd) && record is .Some(r) {
-            let lerr: Option<std.sys.IoError> = try {
-                std.sys.Fs.write_all(fd, record_line(r).view_of())?
-                .None
-            } catch { e => .Some(e) }
-            if lerr.is_some() && failed.is_none() { failed = lerr }
-        }
-        if failed is .Some(e) && !told {
-            told = true
+    }
+    if state.pending {
+        let qerr: Option<std.sys.IoError> = try {
+            write_private(plan.quota_out, "${std.json.encode(state.quota.snapshot(std.time.wall_ns()))}\n")?
+            state.pending = false
+            .None
+        } catch { e => .Some(e) }
+        if qerr is .Some(e) && !state.told {
+            state.told = true
             std.sys.Stdio.eprintln("bproxy: ${io_trouble("the recorder cannot write", e).why}")
         }
     }
-    refused
+    state.refused
+}
+
+/// Writes notes until the channel is closed and empty. A disk that fails is reported once; the proxy goes on.
+fn record_session(plan: RecorderPlan, log: Option<std.os.Fd>, inbox: std.sync.Channel<Note>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let overflow = Mutex.new(Overflow {})
+    defer { let _ = Mutex.into_inner(move overflow) }
+    record_session_with_overflow(plan, log, inbox, overflow)
 }

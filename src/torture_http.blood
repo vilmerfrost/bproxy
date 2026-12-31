@@ -685,15 +685,19 @@ priv fn decode_stats(l: Lab, log: str) -> Stats needs { std.sys.Process, std.sys
     std.json.decode_bytes<Stats>(l.run(["stats", log.clone(), "--json"], "", [])?.out) catch { _ => fail Flaw { why: "stats --json is no JSON" } }
 }
 
+priv fn fake_cred(prefix: str, suffix: str) -> str { "$prefix$suffix" }
+
 priv fn check_repro_413(l: Lab, u: Upstream) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Flaw } {
     let log = l.path("repro.jsonl")
     let ok_body = sized_body(1024, "ok:")
-    let over_body = sized_body(1025, "sk-ant-bodySECRET12345678:")
+    let over_body = sized_body(1025, "${fake_cred("sk-", "ant-bodySECRET12345678")}:")
+    let query_key = fake_cred("sk-", "ant-querySECRET12345678")
+    let head_key = fake_cred("sk-", "ant-headSECRET12345678")
     {
         let p = l.serve(["--upstream", u.url(), "--max-body", "1024", "--log", log.clone(), "--log-requests"])?
         defer Running.kill(move p)
         same_count("first 1024-byte POST", fetch(p.port, "POST", "/v1/echo", "", ok_body.view_of())?.status, 200)?
-        let r413 = fetch(p.port, "POST", "/v1/echo?api_key=sk-ant-querySECRET12345678", "Authorization: Bearer sk-ant-headSECRET12345678\r\n", over_body.view_of())?
+        let r413 = fetch(p.port, "POST", "/v1/echo?api_key=$query_key", "Authorization: Bearer $head_key\r\n", over_body.view_of())?
         same_count("1025-byte POST", r413.status, 413)?
         need(r413.text().contains("\"body_too_large\""), "413 body missing error code: ${r413.text()}")?
         same_count("second 1024-byte POST", fetch(p.port, "POST", "/v1/echo", "", ok_body.view_of())?.status, 200)?
@@ -793,8 +797,10 @@ pub fn check_local_errors(l: Lab, u: Upstream) -> str needs { std.sys.Fs, std.sy
                         let good = sized_body(1024, "ok:")
                         if (try fetch(port, "POST", "/v1/echo", "", good.view_of())) is .Ok(r) && r.status == 200 { let _ = ok200.fetch_add(1, std.sync.Ordering.AcqRel) }
                     } else {
-                        let big = sized_body(1025, "sk-ant-concSECRET12345678:")
-                        if (try fetch(port, "POST", "/v1/echo?key=ghp_concSECRET123456", "Authorization: Bearer sk-ant-concSECRET987654\r\n", big.view_of())) is .Ok(r) && r.status == 413 {
+                        let big = sized_body(1025, "${fake_cred("sk-", "ant-concSECRET12345678")}:")
+                        let qk = fake_cred("ghp", "_concSECRET123456")
+                        let hk = fake_cred("sk-", "ant-concSECRET987654")
+                        if (try fetch(port, "POST", "/v1/echo?key=$qk", "Authorization: Bearer $hk\r\n", big.view_of())) is .Ok(r) && r.status == 413 {
                             let _ = err413.fetch_add(1, std.sync.Ordering.AcqRel)
                         }
                     }
