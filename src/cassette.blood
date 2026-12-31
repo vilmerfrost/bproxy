@@ -5,11 +5,30 @@ namespace bproxy
 /// A log line longer than this is no record of ours.
 const MAX_LINE: u64 = 268_435_456
 
+priv fn valid_record(r: Record) -> bool {
+    if r.kind == "http" {
+        if r.status >= 100 && r.status <= 599 {
+            return !r.method.is_empty() || (r.status >= 400 && !r.error.is_empty())
+        }
+        return r.status == 0 && !r.method.is_empty() && (!r.error.is_empty() || !r.body_omitted.is_empty())
+    }
+    if r.kind == "mcp" {
+        if r.from == "exchange" {
+            return !r.method.is_empty() || !r.tool.is_empty() || !r.error.is_empty() || r.loop_tripped
+        }
+        if r.from == "client" || r.from == "server" {
+            return !r.method.is_empty() || !r.error.is_empty()
+        }
+        return false
+    }
+    false
+}
+
 /// Hands every record of a log to `each`, in order. Answers how many lines were no records: a crash can cut the last one.
 pub fn read_log(path: str, each: (Record) -> ()) -> u64 needs { std.sys.Fs } fails { Trouble } {
     read_lines(path) { line =>
         match try std.json.decode_bytes<Record>(line) {
-            .Ok(r) if r.kind == "http" || r.kind == "mcp" => { each(r); Row.Next },
+            .Ok(r) if valid_record(r) => { each(r); Row.Next },
             .Ok(_) | .Err(_) => Row.Bad,
         }
     }?

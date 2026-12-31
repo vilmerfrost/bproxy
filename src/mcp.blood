@@ -341,21 +341,23 @@ fn replay_mcp_observed(mut refused: bool, plan: McpPlan, path: str) needs { std.
     let tape = Cassette.load(path, "mcp", plan.strict_replay)?
     let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
     defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+    let breaker = Breaker.new(plan.max_loops, plan.window_ns)
     let outbox = std.sync.Channel.new<Note>(4096)
     defer std.sync.Channel.release(move outbox)
     let failed: Option<std.sys.IoError> = .None
     scope {
         let recorder = fork { record_session(plan.recorder, log, outbox) }
-        failed = try { replay_all(plan, mut tape, outbox)?; .None } catch { e => .Some(e) }
+        failed = try { replay_all(plan, mut tape, mut breaker, outbox)?; .None } catch { e => .Some(e) }
         std.sync.Channel.close(outbox)
         let withheld = std.tasks.Task.join_ok(move recorder)
         refused = refused || withheld
     }
+    refused = refused || breaker.trips > 0
     if failed is .Some(e) && !(e.kind is .BrokenPipe) { fail io_trouble("the replay broke off", e) }
     if tape.verdict() is .Some(why) { fail Trouble { why } }
 }
 
-priv fn replay_all(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<Note>) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn replay_all(plan: McpPlan, mut tape: Cassette, mut breaker: Breaker, outbox: std.sync.Channel<Note>) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let s = Splitter.new(plan.capture)
     let going = true
     while going {
@@ -363,15 +365,27 @@ priv fn replay_all(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<N
         let t0 = std.sys.Clock.now()
         while s.take(!going) is .Some(p) {
             if p.to > p.from && read_rpc(p.json()) is .Some(r) && !r.id.is_empty() && !r.is_answer {
-                replay_one(plan, mut tape, outbox, p, r, s.framed, t0)?
+                replay_one(plan, mut tape, mut breaker, outbox, p, r, s.framed, t0)?
             }
         }
     }
 }
 
-priv fn replay_one(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<Note>, p: Piece, r: Rpc, framed: bool, t0: u64)
+priv fn replay_one(plan: McpPlan, mut tape: Cassette, mut breaker: Breaker, outbox: std.sync.Channel<Note>, p: Piece, r: Rpc, framed: bool, t0: u64)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {
+    if breaker.is_open(r.print, t0) {
+        let repeats = breaker.count(r.print, t0)
+        let answer = loop_answer(r, repeats, plan.window_ns / NS_PER_S)
+        std.sys.Stdio.write_out(frame_message(answer, framed).view_of())?
+        breaker.trips += 1
+        note(outbox, plan, RpcNote {
+            at_ns: std.time.wall_ns(), from: "exchange", method: r.method.clone(), tool: r.tool.clone(), request: record_piece(plan, p),
+            response: if plan.recorder.is_idle() { [] } else { std.bytes.of_str(answer) },
+            req_bytes: p.raw.len(), res_bytes: answer.len(), elapsed_ns: std.sys.Clock.now() - t0, error: "loop_detected", tripped: true,
+        })
+        return
+    }
     let code = "replay_miss"
     let error = ""
     let omitted = MISS.clone()
@@ -393,9 +407,11 @@ priv fn replay_one(plan: McpPlan, mut tape: Cassette, outbox: std.sync.Channel<N
     let out = answer ?? std.bytes.Bytes.from_vec(std.bytes.of_str(
         "{\"jsonrpc\":\"2.0\",\"id\":${r.id},\"error\":{\"code\":-32051,\"message\":${json_text("bproxy replay: $omitted")},\"data\":{\"code\":\"$code\"}}}"))
     std.sys.Stdio.write_out(frame_message(out.view_of(), framed).view_of())?
+    let now = std.sys.Clock.now()
+    if error.is_empty() { breaker.forget(r.print) } else { breaker.note(r.print, now) }
     note(outbox, plan, RpcNote {
         at_ns: std.time.wall_ns(), from: "exchange", method: r.method.clone(), tool: r.tool.clone(), request: record_piece(plan, p), response: if plan.recorder.is_idle() { [] } else { out.view_of().to_vec() },
-        req_bytes: p.raw.len(), res_bytes: out.len(), elapsed_ns: std.sys.Clock.now() - t0, error, replayed: true,
+        req_bytes: p.raw.len(), res_bytes: out.len(), elapsed_ns: now - t0, error, replayed: true,
     })
 }
 

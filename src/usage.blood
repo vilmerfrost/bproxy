@@ -159,13 +159,18 @@ priv fn error_name(e: std.json.Cursor) -> str fails { std.json.Bad } {
 
 pub fn clip(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { s[0..s.floor_char_boundary(most)].clone() } }
 
+pub fn body_asks_for_tool(d: [u8], events: bool) -> bool {
+    if events { holds(d, "tool_use") || holds(d, "tool_calls") || holds(d, "function_call") }
+    else { holds(d, "tool_use") || holds(d, "\"tool_calls\"") || holds(d, "function_call") }
+}
+
 /// The body is over. A whole answer is read now, if it was small enough to keep.
 pub fn Reader.end(mut r: Reader, now_ns: u64) {
     if r.events { if !r.line.is_empty() { r.end_line(now_ns) }; return }
     if r.over || r.kept.is_empty() { return }
     let kept = std.mem.replace(mut r.kept, std.bytes.Bytes.new())
     let d = kept.view_of()
-    if holds(d, "tool_use") || holds(d, "\"tool_calls\"") || holds(d, "function_call") { r.tool = true }
+    if body_asks_for_tool(d, false) { r.tool = true }
     tolerate(try {
         let from = std.json.skip_ws(d, 0)
         if from < d.len() && d[from] == '{' { r.document(std.json.Cursor.new(d[from..]))? }

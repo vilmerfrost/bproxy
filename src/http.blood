@@ -499,7 +499,7 @@ priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.
     if desk.trip(mut r) is .Some(trip) {
         s.refuse_loop(desk, r, trip, mut x)
     } else if desk.replaying {
-        keep = s.replay(desk.cassette, r, !desk.plan.recorder.log.is_empty(), mut x)
+        keep = s.replay(desk, r, mut x)
     } else if desk.plan.origin is .Some(o) {
         let rx = std.bytes.Bytes.with_capacity(16_384)
         match try s.ask(desk, o, r, mut rx, mut x) {
@@ -529,10 +529,10 @@ priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.
 }
 
 /// Answers from the cassette. Nothing leaves this machine.
-priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, logging: bool, mut x: Exchange) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Seat.replay(mut s: Seat, desk: Desk, r: Request, mut x: Exchange) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let key = cassette_key(r.head.method, r.head.target, r.body.view_of())
     x.replayed = true
-    let take: Result<Record, NoTake> = tape.with { mut c => try { c.takes[c.play(key)?].clone() } }
+    let take: Result<Record, NoTake> = desk.cassette.with { mut c => try { c.takes[c.play(key)?].clone() } }
     let found: Result<Vec<u8>, NoTake> = match take {
         .Ok(t) => match taken_body(t) { .Ok(body) => .Ok(body), .Err(why) => .Err(NoTake { code: "replay_miss", why }) },
         .Err(none) => .Err(NoTake { code: none.code.clone(), why: none.why.clone() }),
@@ -548,7 +548,10 @@ priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, logging: boo
         x.ttft_ns = std.sys.Clock.now() - r.t0
         x.elapsed_ns = x.ttft_ns
         x.res_bytes = body.len()
-        if logging { x.kept = std.bytes.Bytes.from_vec(body.clone()) }
+        if !sent { x.error = "client_gone" }
+        if !desk.plan.recorder.log.is_empty() { x.kept = std.bytes.Bytes.from_vec(body.clone()) }
+        let asked_for_tool = desk.plan.max_loops > 0 && body_asks_for_tool(body, t.stream)
+        desk.settle(r, x, asked_for_tool)
         return sent && r.keep
     }
     let (code, why) = if found is .Err(none) { (none.code.clone(), none.why.clone()) } else { ("replay_miss", MISS.clone()) }
@@ -557,6 +560,7 @@ priv fn Seat.replay(mut s: Seat, tape: Mutex<Cassette>, r: Request, logging: boo
     x.omitted = why.clone()
     x.local = true
     x.elapsed_ns = std.sys.Clock.now() - r.t0
+    desk.settle(r, x, false)
     let body = s.refuse(ProblemFacts { code, status: 404 }, "bproxy replay: $why (key $key)", r.keep)
     x.res_bytes = body.len()
     r.keep

@@ -254,10 +254,30 @@ pub fn stats_of(path: str) -> Stats needs { std.sys.Fs } fails { Trouble } {
     c.sum(bad)
 }
 
+/// Reject truncated or hand-crafted stub objects that lack core status/outcome fields.
+priv fn valid_meta(r: RecordMeta) -> bool {
+    if r.kind == "http" {
+        if r.status >= 100 && r.status <= 599 {
+            return !r.method.is_empty() || (r.status >= 400 && !r.error.is_empty())
+        }
+        return r.status == 0 && !r.method.is_empty() && !r.error.is_empty()
+    }
+    if r.kind == "mcp" {
+        if r.from == "exchange" {
+            return !r.method.is_empty() || !r.tool.is_empty() || !r.error.is_empty() || r.loop_tripped
+        }
+        if r.from == "client" || r.from == "server" {
+            return !r.method.is_empty() || !r.error.is_empty()
+        }
+        return false
+    }
+    false
+}
+
 fn read_meta(path: str, each: (RecordMeta, [u8]) -> Row) -> u64 needs { std.sys.Fs } fails { Trouble } {
     read_lines(path) { line =>
         match try std.json.decode_bytes<RecordMeta>(line) {
-            .Ok(r) if r.kind == "http" || r.kind == "mcp" => each(r, line),
+            .Ok(r) if valid_meta(r) => each(r, line),
             .Ok(_) | .Err(_) => Row.Bad,
         }
     }?

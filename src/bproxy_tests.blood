@@ -485,7 +485,7 @@ test "inspect numbers valid rows before filtering and clips redacted UTF-8 previ
         let r = Record { kind: "mcp", from: "exchange", tool: "read", loop_tripped: true, body: .Some(body),
             request: .Some("{\"password\":\"SECRETtest\"}"), headers: [Header { name: "Set-Cookie", value: "SECRETcookie" }] }
         let row = std.json.encode(r)
-        std.sys.Fs.write_atomic(path, "{\"kind\":\"http\"}\njunk\n$row\n")?
+        std.sys.Fs.write_atomic(path, "{\"kind\":\"http\",\"method\":\"GET\",\"status\":200,\"ok\":true}\njunk\n$row\n")?
         let f = Filter { loops: true, errors: true, tool: "read" }
         let lines = inspect(path, 1, f)?
         assert lines.len() == 1 && lines[0].n == 2
@@ -662,5 +662,46 @@ test "report_nowait spills past full channel and drains losslessly on shutdown" 
             push_overflow(mut capped, Note.Web(Exchange { status: 503, error: "too_many_connections", local: true, skip_key: true }), 2)
         }
         assert capped.items.len() == 2 && capped.dropped == 1
+    }
+}
+
+test "incomplete JSONL objects count as bad_lines while local 400/503 and hangup logs stay valid" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-schema")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Exact short.jsonl repro: truncated HTTP object with no status/method/error.
+        let short_path = tmp.join("short.jsonl")?
+        std.sys.Fs.write_atomic(short_path, "{\"kind\":\"http\"}\n")?
+        let ss = stats_of(short_path)?
+        assert ss.calls == 0 && ss.http_calls == 0 && ss.errors == 0 && ss.bad_lines == 1
+        assert (try Cassette.load(short_path, "http", true)).is_err()
+
+        // Various incomplete/unknown stubs all count as bad_lines.
+        let bad_path = tmp.join("bad-stubs.jsonl")?
+        std.sys.Fs.write_atomic(
+            bad_path,
+            "{\"kind\":\"http\"}\n{\"kind\":\"http\",\"method\":\"POST\"}\n{\"kind\":\"http\",\"status\":0}\n{\"kind\":\"http\",\"status\":200}\n{\"kind\":\"http\",\"status\":400}\n{\"kind\":\"http\",\"status\":999,\"method\":\"GET\"}\n{\"kind\":\"mcp\"}\n{\"kind\":\"mcp\",\"from\":\"exchange\"}\n{\"kind\":\"mcp\",\"from\":\"client\"}\n{\"kind\":\"rpc\",\"method\":\"tools/call\"}\n{}\n",
+        )?
+        let sb = stats_of(bad_path)?
+        assert sb.calls == 0 && sb.errors == 0 && sb.messages == 0 && sb.bad_lines == 11
+
+        // Legitimate empty-method local refusals (400 bad_request, 503 too_many_connections),
+        // client_gone hangup (status 0 with method+error), and real MCP records remain valid.
+        let good_path = tmp.join("valid-edge.jsonl")?
+        let rows = std.bytes.Bytes.new()
+        rows.push_bytes(record_line(web_record(Exchange { status: 400, error: "bad_request", local: true, skip_key: true }, false)).view_of())
+        rows.push_bytes(record_line(web_record(Exchange { status: 503, error: "too_many_connections", local: true, skip_key: true }, false)).view_of())
+        rows.push_bytes(record_line(web_record(Exchange { method: "POST", target: "/v1/endless", status: 0, error: "client_gone", omitted: "no answer came", local: true }, false)).view_of())
+        rows.push_bytes(record_line(rpc_record(RpcNote { from: "exchange", method: "tools/call", tool: "echo" })).view_of())
+        rows.push_bytes(record_line(rpc_record(RpcNote { from: "client", method: "notifications/initialized" })).view_of())
+        rows.push_str("{\"kind\":\"http\"}\n")
+        std.sys.Fs.write_atomic(good_path, rows.view_of())?
+        let sg = stats_of(good_path)?
+        assert sg.calls == 4 && sg.http_calls == 3 && sg.mcp_calls == 1 && sg.messages == 1 && sg.errors == 3 && sg.status_4xx == 1 && sg.status_5xx == 1 && sg.bad_lines == 1
+        assert sg.error_counts.lookup("400") == .Some(1) && sg.error_counts.lookup("503") == .Some(1) && sg.error_counts.lookup("client_gone") == .Some(1)
+
+        // Exact Astra mini.jsonl key digest matches POST /fail with body "same".
+        assert cassette_key("POST", "/fail", "same") == "04f72bb34c0721ebc69a1484265fd9917a9ddbb3337ac7b2cca015f410f5cdfd"
     }
 }
