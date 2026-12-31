@@ -437,28 +437,39 @@ priv fn Desk.trip(desk: Desk, mut r: Request) -> Option<Trip> needs { std.sys.Cl
     }
 }
 
-priv fn Desk.report(desk: Desk, move x: Exchange) {
-    if desk.plan.recorder.is_idle() { return }
-    // The channel only closes after the last connection.
-    let _ = desk.outbox.send(Note.Web(move x))
+priv fn Desk.report(desk: Desk, move x: Exchange) needs { std.sys.Clock } {
+    desk.report_nowait(move x)
 }
 
-/// Non-blocking report for the accept loop (`503` connection limit), so disk stalls never block accepts.
-/// Spills into `desk.overflow` when the bounded channel is full, so burst rejections are not dropped.
-fn Desk.report_nowait(desk: Desk, move x: Exchange) {
+/// Non-blocking lossless enqueue into the recorder (`outbox` -> `overflow`).
+/// Never blocks on slow log/FIFO writes because the recorder drains into its disk-backed spool continuously.
+/// Only yields briefly if burst producers momentarily outrun the recorder CPU past `OVERFLOW_CAP`.
+fn Desk.report_nowait(desk: Desk, move x: Exchange) needs { std.sys.Clock } {
     if desk.plan.recorder.is_idle() { return }
-    match desk.outbox.try_send(Note.Web(move x)) {
-        .Ok(_) => {},
-        .Err(.Full { item }) => {
-            desk.overflow.with { mut ov =>
-                match desk.outbox.try_send(move item) {
-                    .Ok(_) => {},
-                    .Err(.Full { item: spilled }) => push_overflow(mut ov, move spilled, OVERFLOW_CAP),
-                    .Err(.Closed { item: _ }) => {},
-                }
+    let slot: Option<Note> = match desk.outbox.try_send(Note.Web(move x)) {
+        .Ok(_) => return,
+        .Err(.Full { item }) => .Some(move item),
+        .Err(.Closed { item: _ }) => return,
+    }
+    while slot.is_some() {
+        let wait = desk.overflow.with { mut ov =>
+            let .Some(cur) = std.mem.replace(mut slot, .None) else { return false }
+            match desk.outbox.try_send(move cur) {
+                .Ok(_) => false,
+                .Err(.Closed { item: _ }) => false,
+                .Err(.Full { item: spilled }) => {
+                    if !ov.active || ov.items.len() < OVERFLOW_CAP {
+                        push_overflow(mut ov, move spilled, OVERFLOW_CAP)
+                        false
+                    } else {
+                        slot = .Some(move spilled)
+                        true
+                    }
+                },
             }
-        },
-        .Err(.Closed { item: _ }) => {},
+        }
+        if !wait { return }
+        std.time.sleep(std.time.millis(1))
     }
 }
 
@@ -480,12 +491,18 @@ priv fn Seat.refuse_loop(mut s: Seat, desk: Desk, r: Request, trip: Trip, mut x:
     x.elapsed_ns = std.sys.Clock.now() - r.t0
 }
 
-/// Answers one request. `false` ends the connection.
-priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
+priv struct TurnResult {
+    keep: bool = false,
+    note: Option<Exchange> = .None,
+}
+
+/// Answers one request. `keep == false` ends the connection; the caller releases the connection slot
+/// before reporting the final exchange so a stalled log or teardown race never triggers spurious 503s.
+priv fn Seat.turn(mut s: Seat, desk: Desk) -> TurnResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
     let r = match s.hear(desk.plan) {
         .Whole(r) => r,
-        .Gone => return false,
-        .Refused(x) => { desk.report(move x); s.linger(); return false },
+        .Gone => return TurnResult {},
+        .Refused(x) => { s.linger(); return TurnResult { keep: false, note: .Some(move x) } },
     }
     let _ = desk.busy.fetch_add(1, std.sync.Ordering.AcqRel)
     defer { let _ = desk.busy.fetch_sub(1, std.sync.Ordering.AcqRel) }
@@ -524,8 +541,7 @@ priv fn Seat.turn(mut s: Seat, desk: Desk) -> bool needs { std.sys.Net, std.sys.
     }
     // Last, so that nothing above waits for the recorder.
     if !desk.plan.recorder.log.is_empty() { x.request = r.body.into_vec() } else { x.kept = std.bytes.Bytes.new() }
-    desk.report(move x)
-    keep
+    TurnResult { keep, note: .Some(move x) }
 }
 
 /// Answers from the cassette. Nothing leaves this machine.
@@ -597,18 +613,32 @@ priv fn replay_answer(t: Record, body: [u8], r: Request) -> std.bytes.Bytes {
 
 /// Serves one client until it leaves.
 pub fn serve(desk: Desk, move client: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
-    defer { let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel) }
+    let slot_held = true
+    defer { if slot_held { let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel) } }
     if (try std.sys.Net.set_nonblocking(client, true)).is_err() { std.sys.Net.close_quiet(move client); return }
     let opened = try Watch.open(client)
     let .Ok(watch) = move opened else { std.sys.Net.close_quiet(move client); return }
     let s = Seat { client: move client, rx: std.bytes.Bytes.with_capacity(16_384), link: Link {}, watch: move watch, tls: desk.tls_client() }
-    while !std.tasks.scope_cancelled() && s.turn(desk) {}
-    s.link.close(mut s.watch)
+    let last_note: Option<Exchange> = .None
+    while !std.tasks.scope_cancelled() {
+        let tr = s.turn(desk)
+        if tr.keep {
+            if tr.note is .Some(x) { desk.report(move x) }
+        } else {
+            last_note = move tr.note
+            break
+        }
+    }
+    // Close client socket and release the --max-conns slot before enqueuing the final note
+    // and tearing down upstream/TLS handles so fast reconnecting clients never get a spurious 503.
     s.watch.close()
     let Seat { client: fd, rx: _, link, watch: _, tls: secure_client } = move s
+    std.sys.Net.close_quiet(move fd)
+    slot_held = false
+    let _ = desk.open.fetch_sub(1, std.sync.Ordering.AcqRel)
+    if last_note is .Some(x) { desk.report(move x) }
     match move secure_client { .Some(c) => tls.Client.close(move c), .None => () }
     let Link { plain, secure } = move link
     match move plain { .Some(o) => std.sys.Net.close_quiet(move o), .None => () }
     match move secure { .Some(o) => tls.io.Stream.close(move o), .None => () }
-    std.sys.Net.close_quiet(move fd)
 }

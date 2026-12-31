@@ -197,6 +197,16 @@ pub fn fetch(port: u16, method: str, target: str, extra: str, body: [u8]) -> Rep
     c.receive(method)?
 }
 
+/// One `Connection: close` request that waits for the server's FIN before closing (passive close, no client TIME_WAIT).
+pub fn fetch_close(port: u16, method: str, target: str, body: [u8]) -> Reply needs { std.sys.Net, std.os.Libc } fails { Flaw } {
+    let c = Client.connect(port)?
+    defer Client.close(move c)
+    c.send(request(method, target, "Connection: close\r\n", body).view_of())?
+    let r = c.receive(method)?
+    while c.more() > 0 { c.rx.clear() }
+    r
+}
+
 /// What the scripted upstream saw.
 pub struct Seen { pub heads: Vec<str> = [], pub bodies: Vec<str> = [], pub hangups: u64 = 0, pub connections: u64 = 0 }
 
@@ -205,7 +215,7 @@ pub struct Upstream { pub port: u16, pub seen: Mutex<Seen>, pub stop: Atomic<boo
 
 pub fn Upstream.open() -> Upstream needs { std.sys.Net } fails { Flaw } {
     try {
-        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 256 })?
         errdefer std.sys.Net.close_quiet(move fd)
         std.sys.Net.set_nonblocking(fd, true)?
         let port = std.sys.Net.local_port(fd)?
@@ -330,6 +340,12 @@ priv fn play(u: Upstream, fd: std.os.Fd, h: Head, body: str) -> bool needs { std
             tell(fd, "$STREAM_HEAD\r\n${chunk(pieces)}0\r\n\r\n")
         },
         "/v1/fast" => json_answer(fd, "200 OK", "", "{\"ok\":true}"),
+        "/v1/binary" => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 8\r\n\r\n")
+            for b in [0xFFu8, 0x00u8, 0xFEu8, 0x80u8, 0x01u8, 0x7Fu8, 0xC3u8, 0x28u8] { out.push_byte(b) }
+            (try std.sys.Net.send(fd, out.view_of())).is_ok()
+        },
         "/v1/messages" => json_answer(fd, "200 OK", LIMITS, "{\"id\":\"msg_0\",\"model\":\"claude-sample-1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":100,\"output_tokens\":7}}"),
         "/v1/messages/stream" => {
             if !tell(fd, "$STREAM_HEAD$LIMITS\r\n${chunk(claude_start(25))}") { return false }
@@ -415,7 +431,7 @@ priv fn Upstream.talk(u: Upstream, move fd: std.os.Fd) needs { std.sys.Net, std.
 
 /// Serves until `end`. The caller forks this and joins it.
 pub fn Upstream.work(u: Upstream) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
-    let door = std.sync.Channel.new<std.os.Fd>(0)
+    let door = std.sync.Channel.new<std.os.Fd>(256)
     defer { std.sync.Channel.close_drain(move door) { move fd => std.sys.Net.close_quiet(move fd) } }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []

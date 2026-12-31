@@ -9,7 +9,7 @@ const HELP: str = "bproxy 1.2.0: flight recorder, circuit breaker and quota read
   bproxy stats LOG [--json]                      latency, tokens, errors and loops of a log
   bproxy inspect LOG [--limit N] [--errors-only] [--tool NAME] [--loops-only] [--record N] [--json]
   bproxy doctor [--json]                         what this machine offers
-  bproxy torture-check [--all] [--only N] [--json]  real-socket and process torture suite (32 checks)
+  bproxy torture-check [--all] [--only N] [--json]  real-socket and process torture suite (33 checks)
 
   bproxy COMMAND --help shows the options.
 "
@@ -48,7 +48,7 @@ const HELP_MCP: str = "bproxy mcp [options] -- COMMAND [ARGS...]
 const HELP_STATS: str = "bproxy stats LOG [--json]\n"
 const HELP_INSPECT: str = "bproxy inspect LOG [--limit N] [--errors-only] [--tool NAME] [--loops-only] [--record N] [--json]\n\n  --limit N        the last N records (default 20)\n  --errors-only    failed calls and tripped loops only\n  --loops-only     breaker refusals only\n  --tool NAME      exact tool name\n  --record N       one numbered record with headers and 4096-byte redacted previews\n"
 const HELP_DOCTOR: str = "bproxy doctor [--json]\n"
-const HELP_TORTURE: str = "bproxy torture-check [--all] [--only N] [--json]\n\nRuns the torture suite (32 checks) against real sockets and processes on this machine.\n"
+const HELP_TORTURE: str = "bproxy torture-check [--all] [--only N] [--json]\n\nRuns the torture suite (33 checks) against real sockets and processes on this machine.\n"
 
 priv fn example(command: str) -> str {
     match command {
@@ -100,6 +100,7 @@ priv fn http_plan(a: Args, mut refused: bool) -> HttpPlan needs { std.sys.Fs } f
     let upstream = a.text("--upstream")
     let replay = a.text("--replay")
     if upstream.is_empty() && replay.is_empty() { fail usage_error("bproxy http needs --upstream URL or --replay FILE") }
+    if !upstream.is_empty() && !replay.is_empty() { fail usage_error("bproxy http cannot combine --upstream URL with --replay FILE") }
     needs_replay(a)?
     different_files([a.text("--log"), a.text("--quota-out"), a.text("--ready-file"), replay])?
     let status = a.number("--loop-status", 508, 1, 599)?
@@ -119,11 +120,15 @@ priv fn http_plan(a: Args, mut refused: bool) -> HttpPlan needs { std.sys.Fs } f
 
 priv fn mcp_plan(a: Args) -> McpPlan needs { std.sys.Fs } fails { Trouble } {
     if !a.places.is_empty() { fail usage_error("write the server command behind --") }
-    if (a.rest.is_empty() && a.text("--replay").is_empty()) || (!a.rest.is_empty() && a.rest[0].is_empty()) {
+    let replay = a.text("--replay")
+    if (a.has_rest || !a.rest.is_empty()) && !replay.is_empty() {
+        fail usage_error("bproxy mcp cannot combine --replay FILE with -- COMMAND")
+    }
+    if (a.rest.is_empty() && replay.is_empty()) || (!a.rest.is_empty() && a.rest[0].is_empty()) {
         fail usage_error("bproxy mcp needs -- COMMAND or --replay FILE")
     }
     needs_replay(a)?
-    different_files([a.text("--log"), a.text("--replay")])?
+    different_files([a.text("--log"), replay])?
     McpPlan {
         command: a.rest.clone(), recorder: RecorderPlan { log: a.text("--log") }, max_loops: a.number("--max-loops", 6, 0, 1000)?,
         window_ns: a.number("--loop-window", 300, 1, 86_400)? * NS_PER_S, capture: a.number("--max-capture", 16_777_216, 0, 268_435_456)?,

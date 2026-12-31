@@ -292,6 +292,7 @@ fn run_mcp_observed(mut refused: bool, plan: McpPlan, signals: std.sys.SignalWat
     let outbox = std.sync.Channel.new<Note>(4096)
     defer std.sync.Channel.release(move outbox)
     let failed: Option<std.sys.IoError> = .None
+    let rec = RecordOutcome {}
     scope {
         let recorder = fork { record_session(plan.recorder, log, outbox) }
         failed = try {
@@ -309,8 +310,8 @@ fn run_mcp_observed(mut refused: bool, plan: McpPlan, signals: std.sys.SignalWat
             })
         }
         std.sync.Channel.close(outbox)
-        let withheld = std.tasks.Task.join_ok(move recorder)
-        refused = refused || withheld
+        rec = std.tasks.Task.join_ok(move recorder)
+        refused = refused || rec.refused
     }
     refused = refused || t.breaker.trips > 0
     let status = t.finish()
@@ -318,6 +319,7 @@ fn run_mcp_observed(mut refused: bool, plan: McpPlan, signals: std.sys.SignalWat
         // A client that no longer reads is the usual end of a session.
         if !(e.kind is .BrokenPipe) { fail io_trouble("the session broke off", e) }
     }
+    if rec.lost() { fail Trouble { why: record_loss_why(rec) } }
     status
 }
 
@@ -345,15 +347,17 @@ fn replay_mcp_observed(mut refused: bool, plan: McpPlan, path: str) needs { std.
     let outbox = std.sync.Channel.new<Note>(4096)
     defer std.sync.Channel.release(move outbox)
     let failed: Option<std.sys.IoError> = .None
+    let rec = RecordOutcome {}
     scope {
         let recorder = fork { record_session(plan.recorder, log, outbox) }
         failed = try { replay_all(plan, mut tape, mut breaker, outbox)?; .None } catch { e => .Some(e) }
         std.sync.Channel.close(outbox)
-        let withheld = std.tasks.Task.join_ok(move recorder)
-        refused = refused || withheld
+        rec = std.tasks.Task.join_ok(move recorder)
+        refused = refused || rec.refused
     }
     refused = refused || breaker.trips > 0
     if failed is .Some(e) && !(e.kind is .BrokenPipe) { fail io_trouble("the replay broke off", e) }
+    if rec.lost() { fail Trouble { why: record_loss_why(rec) } }
     if tape.verdict() is .Some(why) { fail Trouble { why } }
 }
 

@@ -1109,3 +1109,263 @@ pub fn check_multiline_sse_and_methods(l: Lab, u: Upstream) -> str
     check_record_field_type_parity(l)?
     "WHATWG SSE (LF/CRLF/CR/chunk-split/BOM/1 MiB parity) matches across live/--replay/--strict-replay and full Record JSONL validation is unified across stats/inspect/replay (HTTP+MCP)"
 }
+
+priv fn make_fifo(path: str) needs { std.sys.Process } fails { Flaw } {
+    let cmd = std.sys.command("mkfifo")
+    cmd.args.push(path.clone())
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail Flaw { why: "mkfifo $path failed: ${std.sys.IoKind.message(kind)}" },
+        std.sys.Nonzero { .. } => fail Flaw { why: "mkfifo $path exited non-zero" },
+    }
+}
+
+priv fn drain_fifo_to_file(fifo_fd: std.os.Fd, out_path: str, resume: Atomic<bool>, stop_empty: Atomic<bool>) -> Result<u64, Flaw>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let out = try { open_log(out_path)? } catch { Trouble { why, .. } => return .Err(Flaw { why }) }
+    defer std.sys.Fs.close_quiet(move out)
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    let total: u64 = 0
+    while !resume.load(std.sync.Ordering.Acquire) {
+        std.time.sleep(std.time.millis(5))
+    }
+    while true {
+        buf.clear()
+        match try std.sys.Fs.read_some_max(fifo_fd, mut buf, 65_536) {
+            .Ok(0) => {
+                if stop_empty.load(std.sync.Ordering.Acquire) { break }
+                std.time.sleep(std.time.millis(2))
+            },
+            .Ok(n) => {
+                let w = try std.sys.Fs.write_all(out, buf.view_of())
+                if w is .Err(e) { return .Err(flaw_io("cannot write drained fifo log", e)) }
+                total += n
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return .Err(flaw_io("cannot read fifo", e)) }
+                std.time.sleep(std.time.millis(2))
+            },
+        }
+    }
+    .Ok(total)
+}
+
+priv fn check_no_spill_files(dir: str) needs { std.sys.Fs } fails { Flaw } {
+    let entries = std.sys.Fs.list(dir) catch { e => fail flaw_io("cannot list $dir", e) }
+    for entry in entries {
+        if entry.name.starts_with(".bproxy-spill-") {
+            fail Flaw { why: "leftover spill file found: ${entry.name}" }
+        }
+    }
+}
+
+priv fn check_cli_target_conflicts(l: Lab) needs { std.sys.Process, std.sys.Env } fails { Flaw } {
+    let tape = l.path("conflict_tape.jsonl")
+    let cases: Vec<(Vec<str>, str)> = [
+        (["http", "--upstream", "http://127.0.0.1:9999", "--replay", tape.clone()], "--upstream"),
+        (["mcp", "--replay", tape.clone(), "--", "cat"], "--replay"),
+        (["mcp", "--replay", tape.clone(), "--"], "--replay"),
+    ]
+    for (args, needle) in cases {
+        let r = l.run(args, "", [])?
+        need(r.code() == 2 && r.err.contains(needle) && r.err.contains("Try: bproxy ") && r.out.is_empty(), "conflict $args exited ${r.code()}: ${r.err}")?
+    }
+    let off = l.run(["mcp", "--replay", tape.clone(), "--", "cat"], "", ["BPROXY_OFF=1"])?
+    need(off.code() == 2 && off.err.contains("--replay"), "BPROXY_OFF=1 mcp --replay -- cat exited ${off.code()}: ${off.err}")?
+}
+
+priv fn check_64_workers_regular_file(l: Lab, u: Upstream)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    let log = l.path("file64.jsonl")
+    let p = l.serve(["--upstream", u.url(), "--log", log.clone(), "--max-loops", "0"])?
+    let port = p.port
+    let ok200 = Atomic.new(0u64)
+    let err503 = Atomic.new(0u64)
+    let other_err = Atomic.new(0u64)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for w in 0..64u64 {
+            workers.push(fork {
+                for i in 0..24u64 {
+                    let res = if (w + i) % 2 == 0 {
+                        try fetch_close(port, "POST", "/v1/echo", "w$w-i$i-utf8-✓")
+                    } else {
+                        try fetch_close(port, "GET", "/v1/binary", "")
+                    }
+                    match res {
+                        .Ok(r) if r.status == 200 => { let _ = ok200.fetch_add(1, std.sync.Ordering.AcqRel) },
+                        .Ok(r) if r.status == 503 => { let _ = err503.fetch_add(1, std.sync.Ordering.AcqRel) },
+                        _ => { let _ = other_err.fetch_add(1, std.sync.Ordering.AcqRel) },
+                    }
+                }
+            })
+        }
+        for t in move workers { std.tasks.Task.join_ok(move t) }
+    }
+    let ended = Running.stop(move p)?
+    need(ended.code() == 0, "64-worker regular-file proxy exited ${ended.code()}: ${ended.err}")?
+    same_count("64-worker regular-file 503s", err503.load(std.sync.Ordering.Acquire), 0)?
+    same_count("64-worker regular-file non-200 errors", other_err.load(std.sync.Ordering.Acquire), 0)?
+    same_count("64-worker regular-file 200 OKs", ok200.load(std.sync.Ordering.Acquire), 1536)?
+    let st = decode_stats(l, log)?
+    same("64-worker regular-file stats", "${st.calls} ${st.http_calls} ${st.errors} ${st.status_5xx} ${st.bad_lines}", "1536 1536 0 0 0")?
+    check_no_spill_files(l.root)?
+}
+
+priv fn check_64_workers_fifo_stall(l: Lab, u: Upstream)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    let fifo = l.path("stall64.fifo")
+    let drained = l.path("stall64.jsonl")
+    make_fifo(fifo)?
+    let reader_fd = std.sys.Fs.open(fifo, .ReadNonBlock) catch { e => fail flaw_io("cannot open stall64 fifo", e) }
+    defer std.sys.Fs.close_quiet(move reader_fd)
+
+    let resume = Atomic.new(false)
+    let stop_empty = Atomic.new(false)
+    let p = l.serve(["--upstream", u.url(), "--log", fifo.clone(), "--max-loops", "0"])?
+    let port = p.port
+    let ok200 = Atomic.new(0u64)
+    let err503 = Atomic.new(0u64)
+    let other_err = Atomic.new(0u64)
+    let drain_res: Result<u64, Flaw> = .Ok(0)
+
+    let run_err: Option<Flaw> = .None
+    scope {
+        let drainer = fork { drain_fifo_to_file(reader_fd, drained, resume, stop_empty) }
+        let unpause = fork {
+            tolerate(try std.tasks.sleep(std.time.millis(1200)))
+            resume.store(true, std.sync.Ordering.Release)
+        }
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for w in 0..64u64 {
+            workers.push(fork {
+                for i in 0..24u64 {
+                    let res = if (w + i) % 2 == 0 {
+                        try fetch_close(port, "POST", "/v1/echo", "w$w-i$i-utf8-✓")
+                    } else {
+                        try fetch_close(port, "GET", "/v1/binary", "")
+                    }
+                    match res {
+                        .Ok(r) if r.status == 200 => { let _ = ok200.fetch_add(1, std.sync.Ordering.AcqRel) },
+                        .Ok(r) if r.status == 503 => { let _ = err503.fetch_add(1, std.sync.Ordering.AcqRel) },
+                        _ => { let _ = other_err.fetch_add(1, std.sync.Ordering.AcqRel) },
+                    }
+                }
+            })
+        }
+        for t in move workers { std.tasks.Task.join_ok(move t) }
+        resume.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move unpause)
+        let stopped = try Running.stop(move p)
+        stop_empty.store(true, std.sync.Ordering.Release)
+        drain_res = std.tasks.Task.join_ok(move drainer)
+        match stopped {
+            .Ok(ended) => {
+                if ended.code() != 0 { run_err = .Some(Flaw { why: "64-worker fifo stall proxy exited ${ended.code()}: ${ended.err}" }) }
+            },
+            .Err(f) => { run_err = .Some(f) },
+        }
+    }
+    if run_err is .Some(f) { fail f }
+    let _ = drain_res?
+
+    same_count("64-worker 503s under 1.2s fifo stall", err503.load(std.sync.Ordering.Acquire), 0)?
+    same_count("64-worker non-200 errors under 1.2s fifo stall", other_err.load(std.sync.Ordering.Acquire), 0)?
+    same_count("64-worker 200 OKs under 1.2s fifo stall", ok200.load(std.sync.Ordering.Acquire), 1536)?
+    let st = decode_stats(l, drained)?
+    same("64-worker fifo stall stats", "${st.calls} ${st.http_calls} ${st.errors} ${st.status_5xx} ${st.bad_lines}", "1536 1536 0 0 0")?
+    check_no_spill_files(l.root)?
+}
+
+priv fn check_paused_fifo_overload(l: Lab, u: Upstream)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    let fifo = l.path("overload.fifo")
+    let drained = l.path("overload.jsonl")
+    make_fifo(fifo)?
+    let reader_fd = std.sys.Fs.open(fifo, .ReadNonBlock) catch { e => fail flaw_io("cannot open overload fifo", e) }
+    defer std.sys.Fs.close_quiet(move reader_fd)
+
+    let resume = Atomic.new(false)
+    let stop_empty = Atomic.new(false)
+    let p = l.serve(["--upstream", u.url(), "--max-conns", "1", "--log", fifo.clone(), "--max-loops", "0"])?
+    let port = p.port
+
+    // Hold the single allowed connection open so every blast connection gets 503 while the FIFO is paused.
+    let holder = Client.connect(port) catch { e => { Running.kill(move p); fail e } }
+    let got503 = Atomic.new(0u64)
+    let other = Atomic.new(0u64)
+    let drain_res: Result<u64, Flaw> = .Ok(0)
+    // 24 workers x 2,834 = 68,016 (> OVERFLOW_CAP 65,536 + outbox 1,024 = 66,560).
+    let per_worker: u64 = 2834
+    let expected: u64 = 24 * per_worker
+
+    let run_err: Option<Flaw> = .None
+    let held_init = try {
+        holder.send(request("GET", "/v1/fast", "", "").view_of())?
+        let held_reply = holder.receive("GET")?
+        same_count("held slot initial 200", held_reply.status, 200)?
+    }
+    if held_init is .Err(f) {
+        Client.close(move holder)
+        Running.kill(move p)
+        fail f
+    }
+    let first_err = Mutex.new("")
+    scope {
+        let drainer = fork { drain_fifo_to_file(reader_fd, drained, resume, stop_empty) }
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..24u64 {
+            workers.push(fork {
+                for _ in 0..per_worker {
+                    match try fetch_close(port, "GET", "/v1/fast", "") {
+                        .Ok(r) if r.status == 503 => { let _ = got503.fetch_add(1, std.sync.Ordering.AcqRel) },
+                        .Ok(r) => {
+                            let _ = other.fetch_add(1, std.sync.Ordering.AcqRel)
+                            first_err.with { mut s => if s.is_empty() { s = "unexpected status ${r.status}" } }
+                        },
+                        .Err(f) => {
+                            let _ = other.fetch_add(1, std.sync.Ordering.AcqRel)
+                            first_err.with { mut s => if s.is_empty() { s = f.why.clone() } }
+                        },
+                    }
+                }
+            })
+        }
+        for t in move workers { std.tasks.Task.join_ok(move t) }
+        // Resume FIFO drain ONLY AFTER all 68,016 503s finished while FIFO was paused.
+        resume.store(true, std.sync.Ordering.Release)
+        Client.close(move holder)
+        let stopped = try Running.stop(move p)
+        stop_empty.store(true, std.sync.Ordering.Release)
+        drain_res = std.tasks.Task.join_ok(move drainer)
+        match stopped {
+            .Ok(ended) => {
+                if ended.code() != 0 { run_err = .Some(Flaw { why: "paused-FIFO overload proxy exited ${ended.code()}: ${ended.err}" }) }
+            },
+            .Err(f) => { run_err = .Some(f) },
+        }
+    }
+    let sample_err = Mutex.into_inner(move first_err)
+    if run_err is .Some(f) { fail f }
+    let _ = drain_res?
+
+    need(other.load(std.sync.Ordering.Acquire) == 0, "paused-FIFO overload non-503 responses: ${other.load(std.sync.Ordering.Acquire)} (first: $sample_err)")?
+    same_count("paused-FIFO overload 503 count", got503.load(std.sync.Ordering.Acquire), expected)?
+    let st = decode_stats(l, drained)?
+    same("paused-FIFO overload stats", "${st.calls} ${st.errors} ${st.status_5xx} ${st.bad_lines}", "${expected + 1} $expected $expected 0")?
+    need(st.error_counts.lookup("503") == .Some(expected), "503 error_counts mismatch")?
+    check_no_spill_files(l.root)?
+}
+
+pub fn check_fifo_spool_and_conflicts(l: Lab, u: Upstream) -> str
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Flaw }
+{
+    check_cli_target_conflicts(l)?
+    check_64_workers_regular_file(l, u)?
+    check_64_workers_fifo_stall(l, u)?
+    check_paused_fifo_overload(l, u)?
+    "68,016/68,016 paused-FIFO 503s spooled losslessly with 0 leftover temp files, 64 workers x 1,536 mixed requests (regular file + 1.2s FIFO stall) had 0 spurious 503s, and conflicting CLI targets exit 2"
+}

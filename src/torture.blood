@@ -9,7 +9,7 @@ pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub deta
 @derive(std.Json)
 pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
 
-const NAMES: [str; 32] = [
+const NAMES: [str; 33] = [
     "HTTP passes through byte for byte",
     "event streams arrive live",
     "added latency",
@@ -42,6 +42,7 @@ const NAMES: [str; 32] = [
     "local rejections are logged, redacted and counted in stats",
     "replay circuit breaker and incomplete stats records",
     "multiline SSE tool detection and strict HTTP method stats validation",
+    "lossless paused-FIFO spooling, 64-worker stall stability and CLI target conflicts",
 ]
 
 /// The checks that need the scripted upstream.
@@ -68,6 +69,7 @@ priv fn http_check(l: Lab, u: Upstream, number: u64) -> str
         30 => check_local_errors(l, u)?,
         31 => check_replay_breaker_and_stats(l, u)?,
         32 => check_multiline_sse_and_methods(l, u)?,
+        33 => check_fifo_spool_and_conflicts(l, u)?,
         _ => fail Flaw { why: "there is no check $number" },
     }
 }

@@ -7,6 +7,8 @@ pub struct Args {
     pub places: Vec<str> = [],
     /// What follows `--`.
     pub rest: Vec<str> = [],
+    /// Whether `--` appeared on the command line.
+    pub has_rest: bool = false,
 }
 
 priv fn listed(word: str, all: Vec<str>) -> bool { all.contains(word) }
@@ -17,7 +19,7 @@ pub fn Args.parse(raw: Vec<str>, valued: Vec<str>, flags: Vec<str>) -> Args fail
     while i < raw.len() {
         let word = raw[i].clone()
         i += 1
-        if word == "--" { a.rest = raw.slice(i, raw.len()); break }
+        if word == "--" { a.has_rest = true; a.rest = raw.slice(i, raw.len()); break }
         if word == "--help" || word == "-h" { let _ = a.flags.insert("--help"); continue }
         if !word.starts_with("-") { a.places.push(move word); continue }
         let eq = std.bytes.find_byte(word, 0, word.len(), '=')

@@ -4,7 +4,7 @@
    Blood code. Never guess Rust or Zig syntax.
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` and the `tls.Tls` layer in `main.blood` and tests only, functions of 450 lines or less.
 3. **No secret on the disk.** Only the recorder writes traffic after `src/scrub.blood` cleans it. The ready file holds the bound URL and PID. Request headers are never recorded.
-4. Gate: `blood check && blood lint && blood test`, a release build, `./bproxy torture-check --all` (`32/32`), then
+4. Gate: `blood check && blood lint && blood test`, a release build, `./bproxy torture-check --all` (`33/33`), then
    `bsynth scan --repo . --json`. No findings.
 5. `bsafe` and `btelemetry` are `.Git` dependencies at fixed commits. After a change of `rev` run `blood pkg lock` and update README.md.
 6. [README.md](README.md) changes with the behavior, in the same commit.

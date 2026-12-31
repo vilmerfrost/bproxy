@@ -261,7 +261,7 @@ test "MCP capture and framing are independent of read boundaries" {
 }
 
 test "a withheld stream marks the session even after a normal exchange" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bproxy")?
         defer std.r#test.TempDir.close(move tmp)?
         let log = Option.Some(open_log(tmp.join("events")?)?)
@@ -273,12 +273,13 @@ test "a withheld stream marks the session even after a normal exchange" {
         let _ = ch.send(Note.Web(Exchange { events: true, kept: move stream }))
         let _ = ch.send(Note.Web(Exchange { status: 200 }))
         std.sync.Channel.close(ch)
-        assert record_session(RecorderPlan {}, log, ch)
+        let rec = record_session(RecorderPlan {}, log, ch)
+        assert rec.refused && !rec.lost()
     }
 }
 
 test "a secret split across MCP JSON text chunks is withheld and marks the session refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let split = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ghp_mcp\"},{\"type\":\"text\",\"text\":\"splitSECRET12345\"}],\"isError\":false}}"
         assert cleaned(split, false) == "withheld"
         let err_split = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ghp_mcp\"},{\"type\":\"text\",\"text\":\"splitSECRET12345\"}],\"isError\":true}}"
@@ -296,7 +297,8 @@ test "a secret split across MCP JSON text chunks is withheld and marks the sessi
         let _ = ch.send(Note.Rpc(RpcNote { from: "exchange", method: "tools/call", tool: "split-leak", response: std.bytes.of_str(split) }))
         let _ = ch.send(Note.Rpc(RpcNote { from: "exchange", method: "tools/call", tool: "count", response: std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}") }))
         std.sync.Channel.close(ch)
-        assert record_session(RecorderPlan { log: log_path.clone() }, log, ch)
+        let rec = record_session(RecorderPlan { log: log_path.clone() }, log, ch)
+        assert rec.refused && !rec.lost()
         let disk = std.sys.Fs.read_text(log_path)?
         assert !disk.contains("ghp_mcp") && !disk.contains("splitSECRET") && !disk.contains("SECRET")
         assert disk.contains(SECRET_OMISSION)
@@ -310,12 +312,13 @@ test "a secret split across MCP JSON text chunks is withheld and marks the sessi
         let single = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ghp_singleSECRET123456\"}]}}"
         let _ = ch2.send(Note.Rpc(RpcNote { from: "exchange", method: "tools/call", tool: "leak", response: std.bytes.of_str(single) }))
         std.sync.Channel.close(ch2)
-        assert !record_session(RecorderPlan { log: clean_path.clone() }, clean_log, ch2)
+        let rec2 = record_session(RecorderPlan { log: clean_path.clone() }, clean_log, ch2)
+        assert !rec2.refused && !rec2.lost()
     }
 }
 
 test "recorder flushes a quota-only batch ending in a blocked request" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bproxy")?
         defer std.r#test.TempDir.close(move tmp)?
         let path = tmp.join("snapshot.json")?
@@ -326,7 +329,8 @@ test "recorder flushes a quota-only batch ending in a blocked request" {
         std.sync.Channel.close(ch)
         let log: Option<std.os.Fd> = .None
         defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
-        assert !record_session(RecorderPlan { quota_out: path.clone() }, log, ch)
+        let rec = record_session(RecorderPlan { quota_out: path.clone() }, log, ch)
+        assert !rec.refused && !rec.lost()
         let s = std.json.decode_bytes<Snapshot>(std.sys.Fs.read_text(path)?)?
         assert s.schema == 1 && s.provider == "claude" && s.recent_429 == 1 && s.headroom_pct == Option.Some(0.0)
     }
@@ -521,7 +525,7 @@ test "peek_request_line bounds rejected heads and Body.pending tracks declared c
 }
 
 test "local rejections redact query secrets, skip cassette keys and leave quota untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bproxy-local")?
         defer std.r#test.TempDir.close(move tmp)?
         let log_path = tmp.join("traffic.jsonl")?
@@ -546,7 +550,8 @@ test "local rejections redact query secrets, skip cassette keys and leave quota 
         std.sync.Channel.close(qch)
         let no_log: Option<std.os.Fd> = .None
         defer { match move no_log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
-        assert !record_session(RecorderPlan { quota_out: local_quota.clone() }, no_log, qch)
+        let qrec = record_session(RecorderPlan { quota_out: local_quota.clone() }, no_log, qch)
+        assert !qrec.refused && !qrec.lost()
         assert !std.sys.Fs.exists(local_quota)?
 
         // Local rejections do not break loose or strict replay cassettes.
@@ -570,7 +575,8 @@ test "local rejections redact query secrets, skip cassette keys and leave quota 
             omitted: "no answer came", local: true,
         }))
         std.sync.Channel.close(ch)
-        assert !record_session(RecorderPlan { log: log_path.clone(), quota_out: quota_path.clone(), requests: true }, log, ch)
+        let lrec = record_session(RecorderPlan { log: log_path.clone(), quota_out: quota_path.clone(), requests: true }, log, ch)
+        assert !lrec.refused && !lrec.lost()
         // Strict replay ignores skip_key 413 while still tracking 502 no-answer records.
         let loose = Cassette.load(log_path, "http", false)?
         assert (try loose.play(cassette_key("POST", "/v1/echo", "ok"))).is_ok()
@@ -617,7 +623,7 @@ test "stats handles empty, whitespace, corrupt lines and 4xx/5xx breakdowns" {
 }
 
 test "report_nowait spills past full channel and drains losslessly on shutdown" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bproxy-overflow")?
         defer std.r#test.TempDir.close(move tmp)?
         let log_path = tmp.join("burst503.jsonl")?
@@ -648,7 +654,8 @@ test "report_nowait spills past full channel and drains losslessly on shutdown" 
         assert spilled == total - 1024 && dropped == 0
 
         std.sync.Channel.close(desk.outbox)
-        assert !record_session_with_overflow(desk.plan.recorder, log, desk.outbox, desk.overflow)
+        let rec = record_session_with_overflow(desk.plan.recorder, log, desk.outbox, desk.overflow)
+        assert !rec.refused && !rec.lost()
         let remaining = desk.overflow.with { mut ov => ov.items.len() }
         assert remaining == 0
 
@@ -1120,5 +1127,116 @@ test "decode_log_record enforces full Record field-type parity across stats, ins
         assert dmcp.metadata.kind == "mcp" && dmcp.metadata.from == "exchange" && dmcp.metadata.tool == "ping"
         let cmcp = Cassette.load(mcp_ok, "mcp", true)?
         assert cmcp.takes.len() == 2
+    }
+}
+
+/// Fault-injecting Fs layer that fails spill creation or destination writes for recorder loss tests.
+layer FailSpillOrWrite(fail_spill: bool, fail_write: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if fail_spill && how == .ReadWriteCreateNew { fail std.sys.io_of(std.os.ENOSPC, "spill") }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if fail_write { fail std.sys.io_of(std.os.ENOSPC, "log") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "recorder spools past memory cap in strict order, leaves zero temp files, and reports write loss" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bproxy-spool")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let log_path = tmp.join("spooled.jsonl")?
+        let log = Option.Some(open_log(log_path)?)
+        defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+
+        let total: u64 = 500
+        let ch = std.sync.Channel.new<Note>(1024)
+        defer std.sync.Channel.release(move ch)
+        let overflow = Mutex.new(Overflow {})
+        defer { let _ = Mutex.into_inner(move overflow) }
+        for i in 0..total {
+            let _ = ch.send(Note.Web(Exchange {
+                at_ns: 1_700_000_000_000_000_000 + i.to_i64(),
+                method: "GET",
+                target: "/item/$i",
+                status: 200,
+                res_bytes: 2,
+                kept: std.bytes.Bytes.from_vec(std.bytes.of_str("ok")),
+            }))
+        }
+        std.sync.Channel.close(ch)
+        // Tiny 1024-byte memory cap forces repeated spill-to-disk and drain cycles.
+        let rec = record_session_with_spool_cap(RecorderPlan { log: log_path.clone() }, log, ch, overflow, 1024)
+        assert !rec.refused && !rec.lost()
+
+        // Verify strict chronological order and zero leftover spill files.
+        let seen: Vec<str> = []
+        read_log(log_path) { r => seen.push(r.target.clone()) }?
+        assert seen.len() == total
+        for i in 0..total { assert seen[i] == "/item/$i" }
+        let entries = std.sys.Fs.list(tmp.path())?
+        assert entries.len() == 1 && entries[0].name == "spooled.jsonl"
+
+        // Simulated spill-file disk-full failure marks the outcome lost (non-zero exit trigger).
+        let fail_path = tmp.join("spill_fail.jsonl")?
+        let flog = Option.Some(open_log(fail_path)?)
+        defer { match move flog { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+        let fch = std.sync.Channel.new<Note>(16)
+        defer std.sync.Channel.release(move fch)
+        let fov = Mutex.new(Overflow {})
+        defer { let _ = Mutex.into_inner(move fov) }
+        for i in 0..10u64 {
+            let _ = fch.send(Note.Web(Exchange {
+                at_ns: 1_700_000_000_000_000_000 + i.to_i64(),
+                method: "GET",
+                target: "/fail/$i",
+                status: 503,
+                error: "too_many_connections",
+                local: true,
+                skip_key: true,
+            }))
+        }
+        std.sync.Channel.close(fch)
+        let spill_err_rec = provide { FailSpillOrWrite(true, false) } {
+            record_session_with_spool_cap(RecorderPlan { log: fail_path.clone() }, flog, fch, fov, 64)
+        }
+        assert spill_err_rec.lost() && spill_err_rec.dropped > 0
+
+        // Simulated destination write failure also marks the outcome lost.
+        let wpath = tmp.join("write_fail.jsonl")?
+        let wlog = Option.Some(open_log(wpath)?)
+        defer { match move wlog { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
+        let wch = std.sync.Channel.new<Note>(4)
+        defer std.sync.Channel.release(move wch)
+        let wov = Mutex.new(Overflow {})
+        defer { let _ = Mutex.into_inner(move wov) }
+        let _ = wch.send(Note.Web(Exchange { method: "GET", target: "/w", status: 200 }))
+        std.sync.Channel.close(wch)
+        let write_err_rec = provide { FailSpillOrWrite(false, true) } {
+            record_session_with_spool_cap(RecorderPlan { log: wpath.clone() }, wlog, wch, wov, SPOOL_MEM_CAP)
+        }
+        assert write_err_rec.lost() && write_err_rec.write_failed
+    }
+}
+
+test "contradictory CLI target combinations fail with exit 2" {
+    provide { std.sys.Host } {
+        let refused = false
+        let a1 = Args.parse(["--upstream", "http://127.0.0.1:9999", "--replay", "tape.jsonl"], [
+            "--listen", "--upstream", "--log", "--quota-out", "--account", "--provider", "--max-loops", "--loop-window", "--loop-status", "--replay",
+            "--ready-file", "--max-body", "--max-capture", "--timeout", "--max-conns",
+        ], ["--log-requests", "--strict-replay"])?
+        let r1 = try http_plan(a1, mut refused)
+        assert r1 is .Err(Trouble { why, exit }) && exit == 2 && why.contains("--upstream") && why.contains("--replay")
+
+        let a2 = Args.parse(["--replay", "tape.jsonl", "--", "cat"], ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], ["--strict-replay"])?
+        let r2 = try mcp_plan(a2)
+        assert r2 is .Err(Trouble { why, exit }) && exit == 2 && why.contains("--replay") && why.contains("COMMAND")
+
+        let a3 = Args.parse(["--replay", "tape.jsonl", "--"], ["--log", "--max-loops", "--loop-window", "--replay", "--max-capture"], ["--strict-replay"])?
+        let r3 = try mcp_plan(a3)
+        assert r3 is .Err(Trouble { why, exit }) && exit == 2 && why.contains("--replay")
     }
 }

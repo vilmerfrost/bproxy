@@ -46,7 +46,7 @@ blood pkg fetch && blood build --release -o ./bproxy
 | `--account ID`, `--provider NAME` | Names in the snapshot. The provider is guessed from the host, then from the path |
 | `--max-loops N`, `--loop-window SECS` | Repeats before the breaker trips (6, 0 turns it off) within this time (300) |
 | `--loop-status CODE` | 508 or 429 for a tripped request. Default 508 |
-| `--replay FILE` | Answers from a cassette. Nothing is sent anywhere |
+| `--replay FILE` | Answers from a cassette. Nothing is sent anywhere. Cannot be combined with `--upstream` |
 | `--strict-replay` | With `--replay`: each recorded answer once, and exit 1 if the run and the cassette differ. See [Strict replay](#strict-replay) |
 | `--max-body`, `--max-capture`, `--timeout`, `--max-conns` | 64 MiB per request, 16 MiB kept per answer, 600 s of silence, 128 connections |
 
@@ -67,7 +67,8 @@ Every locally generated error response is logged to `--log` (redacted, without k
 ## `bproxy mcp`
 
 ```sh
-bproxy mcp [--log FILE] [--max-loops N] [--loop-window SECS] [--replay FILE [--strict-replay]] [--max-capture BYTES] -- COMMAND [ARGS...]
+bproxy mcp [--log FILE] [--max-loops N] [--loop-window SECS] [--max-capture BYTES] -- COMMAND [ARGS...]
+bproxy mcp --replay FILE [--strict-replay] [--log FILE] [--max-loops N] [--loop-window SECS] [--max-capture BYTES]
 ```
 
 Put it in front of the server command in the client's configuration. Messages may stand on lines of their own or behind
@@ -188,7 +189,9 @@ The table dates from 1.0.1. On macOS, version 1.1.0 took 3 / 8 µs of its own pe
 21 to 43 µs at the median, and 99 µs in one run on a busy one. The 95th percentile there follows the load of the machine.
 
 The breaker reads top-level request fields in one pass and reuses the whole-request fingerprint. With `--max-loops 0`,
-it skips message indexing and fingerprinting. The recorder handles cleaning, cassette hashing and disk writes.
+it skips message indexing and fingerprinting. The recorder handles cleaning, cassette hashing and disk writes; when a slow
+log or paused FIFO stalls writes, scrubbed JSONL lines spill to an unlinked private `0600` temp file and drain in order
+without blocking connections or dropping records. If disk or log writes genuinely fail and records are lost, bproxy exits non-zero.
 Without a log, SSE usage is read event by event and the recorder queue holds no request or response bodies.
 
 Each client connection has one poller for as long as it lives. While a slow client holds up an answer, the poller waits for
@@ -219,7 +222,7 @@ to finish before cancelling socket waits.
 
 Exit status: 0 done, 1 failed, 2 wrong usage, 78 turned off. `mcp` exits with the status of its server.
 
-Unknown flags, missing or empty option values, missing log arguments for `stats` and `inspect`, and missing proxy targets
+Unknown flags, missing or empty option values, missing log arguments for `stats` and `inspect`, contradictory target combinations (`http --upstream` with `--replay`, or `mcp --replay` with `-- COMMAND`), and missing proxy targets
 exit with 2. Standard error names the problem and shows a valid command. Use `--log=-name` or `./-name` for a file
 whose name starts with a dash. Everything after `mcp`'s `--` belongs to the server, including `--help`.
 
@@ -261,6 +264,7 @@ false certificate, and an MCP server that misbehaves on request. A check that ca
 30. Local rejections (`413`, chunked `413`, `508`, `504`, concurrent mixed `200`/`413`) logged, redacted and counted in `stats`
 31. Replay circuit breaker enforcement (`--replay` and `--strict-replay`, `--max-loops 1` and `6`, HTTP and MCP) and incomplete JSONL `bad_lines` validation in `stats`
 32. WHATWG SSE `data:` stream parsing (LF, CRLF, bare CR, chunk-split CRLF, leading UTF-8 BOM, comments, EOF, prose control, and exact 1 MiB / 1 MiB+1 boundary parity) across live, `--replay` and `--strict-replay`, plus unified HTTP JSONL record validation across `stats`, `inspect`, and replay
+33. Sustained paused-FIFO overload beyond `OVERFLOW_CAP` (68,016/68,016 lossless delivery via private unlinked `0600` spill file), 64 concurrent workers × 1,536 mixed binary/UTF-8 requests under a 1.2 s paused FIFO with zero spurious 503s, and exit-2 rejection of conflicting `http --upstream --replay` and `mcp --replay -- COMMAND` targets
 
 ## Local telemetry
 

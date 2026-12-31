@@ -26,8 +26,42 @@ pub fn Desk.close(move desk: Desk) {
     let _ = Mutex.into_inner(move overflow)
 }
 
+priv fn linger_refused(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rest = std.bytes.Bytes.new()
+    while true {
+        rest.clear()
+        match try std.sys.Net.recv_upto(fd, mut rest, 65_536) {
+            .Ok(0) => return,
+            .Ok(_) => {},
+            .Err(e) if e.kind is .WouldBlock => break,
+            .Err(_) => return,
+        }
+    }
+    let opened = try std.sys.Poll.open()
+    let .Ok(p) = move opened else { return }
+    defer { tolerate(try std.sys.Poll.close(mut p)) }
+    if (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() { return }
+    let deadline = std.sys.Clock.now() + 20 * NS_PER_MS
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    while true {
+        let left = less(deadline, std.sys.Clock.now())
+        if left == 0 { return }
+        let n = std.sys.Poll.wait(mut p, mut events, .Some(left)) catch { std.sys.IoError { .. } => return }
+        if n == 0 { return }
+        while true {
+            rest.clear()
+            match try std.sys.Net.recv_upto(fd, mut rest, 65_536) {
+                .Ok(0) => return,
+                .Ok(_) => {},
+                .Err(e) if e.kind is .WouldBlock => break,
+                .Err(_) => return,
+            }
+        }
+    }
+}
+
 /// Refuses a connection. The request it brings is read for 20 ms at most, so that the answer survives the close.
-priv fn turn_away(desk: Desk, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+priv fn turn_away(desk: Desk, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move fd)
     let t0 = std.sys.Clock.now()
     let at_ns = std.time.wall_ns()
@@ -42,19 +76,11 @@ priv fn turn_away(desk: Desk, move fd: std.os.Fd) needs { std.sys.Net, std.sys.C
         error: "too_many_connections", local: true, skip_key: true,
     })
     if said.is_err() { return }
-    let rest = std.bytes.Bytes.new()
-    for _ in 0..20 {
-        rest.clear()
-        match try std.sys.Net.recv_upto(fd, mut rest, 65_536) {
-            .Ok(0) => return,
-            .Ok(_) => {},
-            .Err(e) => { if !(e.kind is .WouldBlock) { return }; std.time.sleep(std.time.millis(1)) },
-        }
-    }
+    linger_refused(fd)
 }
 
 /// Puts a counted client at the door. One that does not fit gives its place back before it is refused.
-fn Desk.hand_over(desk: Desk, door: std.sync.Channel<std.os.Fd>, move client: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+fn Desk.hand_over(desk: Desk, door: std.sync.Channel<std.os.Fd>, move client: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match door.try_send(move client) {
         .Ok(_) => true,
         .Err(.Full { item }) | .Err(.Closed { item }) => {
@@ -156,7 +182,9 @@ fn run_http_observed(mut refused: bool, plan: HttpPlan, replay: str, signals: st
     defer Desk.close(move desk)
     let log: Option<std.os.Fd> = if plan.recorder.log.is_empty() { .None } else { .Some(open_log(plan.recorder.log)?) }
     defer { match move log { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }
-    let listener = try { std.sys.Net.listen(plan.listen, std.sys.ListenOptions {})? } catch { e => {
+    std.sys.Process.ignore_sigpipe()
+    let backlog = std.num.max(plan.max_conns.to_i32(), 256)
+    let listener = try { std.sys.Net.listen(plan.listen, std.sys.ListenOptions { backlog })? } catch { e => {
         let trouble = io_trouble("cannot listen", e)
         if e.kind is .Other { code } && code == std.os.EADDRINUSE { trouble.why.push(" (try --listen 127.0.0.1:0)") }
         fail trouble
@@ -171,16 +199,19 @@ fn run_http_observed(mut refused: bool, plan: HttpPlan, replay: str, signals: st
     }
     std.sys.Stdio.eprintln("bproxy http: listening on $listen -> $to")
     let failed: Option<std.sys.IoError> = .None
+    let rec = RecordOutcome {}
     scope {
         let recorder = fork { record_session_with_overflow(plan.recorder, log, desk.outbox, desk.overflow) }
         failed = try { accept_until_signal(desk, listener, signals)?; .None } catch { e => .Some(e) }
         std.sync.Channel.close(desk.outbox)
-        refused = std.tasks.Task.join_ok(move recorder)
+        rec = std.tasks.Task.join_ok(move recorder)
+        refused = rec.refused
     }
     if failed is .Some(e) { fail io_trouble("the proxy stopped", e) }
     let trips = desk.breaker.with { mut b => b.trips }
     refused = refused || trips > 0
     std.sys.Stdio.eprintln("bproxy http: stopped, $trips loops broken")
+    if rec.lost() { fail Trouble { why: record_loss_why(rec) } }
     let verdict = desk.cassette.with { mut c => c.verdict() }
     if verdict is .Some(why) { fail Trouble { why } }
 }
