@@ -4,17 +4,20 @@ namespace bproxy
 
 const HELP: str = "bproxy 1.2.0: flight recorder, circuit breaker and quota reader for LLM and MCP traffic
 
-  bproxy http --upstream URL [options]           local reverse proxy for an LLM API
-  bproxy mcp [options] -- COMMAND [ARGS...]      wiretap around an MCP stdio server
-  bproxy stats LOG [--json]                      latency, tokens, errors and loops of a log
+  bproxy http --upstream URL [options]                     local reverse proxy for an LLM API
+  bproxy http --replay FILE [--strict-replay] [options]    offline HTTP replay from a cassette
+  bproxy mcp [options] -- COMMAND [ARGS...]                wiretap around an MCP stdio server
+  bproxy mcp --replay FILE [--strict-replay] [options]     offline MCP replay from a cassette
+  bproxy stats LOG [--json]                                latency, tokens, errors and loops of a log
   bproxy inspect LOG [--limit N] [--errors-only] [--tool NAME] [--loops-only] [--record N] [--json]
-  bproxy doctor [--json]                         what this machine offers
-  bproxy torture-check [--all] [--only N] [--json]  real-socket and process torture suite (33 checks)
+  bproxy doctor [--json]                                   what this machine offers
+  bproxy torture-check [--all] [--only N] [--json]         real-socket and process torture suite (33 checks)
 
   bproxy COMMAND --help shows the options.
 "
 
 const HELP_HTTP: str = "bproxy http --upstream URL [options]
+bproxy http --replay FILE [--strict-replay] [options]
 
   --listen ADDR         loopback address to listen on (default 127.0.0.1:8787, port 0 picks one)
   --ready-file FILE     atomically publish listen URL and pid (JSON, mode 0600)
@@ -36,6 +39,7 @@ const HELP_HTTP: str = "bproxy http --upstream URL [options]
 "
 
 const HELP_MCP: str = "bproxy mcp [options] -- COMMAND [ARGS...]
+bproxy mcp --replay FILE [--strict-replay] [options]
 
   --log FILE            append one JSON line per request, with its answer; also the cassette for --replay
   --max-loops N         identical failing calls before the breaker trips (default 6, 0 off)

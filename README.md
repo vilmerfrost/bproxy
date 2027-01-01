@@ -126,6 +126,11 @@ A replay sends what the log holds. If something was redacted, the replay has `[R
 `"redacted":true`. A recorded stream comes back at once, not at its old pace. An answer that was cut off, was larger than
 `--max-capture`, or held a secret spread over several events or MCP JSON text pieces has no body to replay; `body_omitted` says why.
 
+A cassette may contain both HTTP and MCP records: `bproxy http --replay` loads only `http` records and `bproxy mcp --replay`
+loads only `mcp` records, skipping valid records of the other kind as well as local breaker refusals (`loop_tripped`).
+Under `--strict-replay`, every line in the file must still decode as a valid HTTP or MCP record, unused-answer tracking
+applies only to the selected kind, and a cassette with no replayable records of that kind fails at startup.
+
 ### Strict replay
 
 The usual replay forgives: it repeats the last answer when a client asks once more. Add `--strict-replay` to `http` or `mcp`

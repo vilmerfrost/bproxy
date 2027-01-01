@@ -47,7 +47,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 - No random bytes, no TLS. Never put a fixed seed in `link.blood`.
 - A replay never reaches the network. A miss is an error.
 - `tolerate(try ...)` marks a failure that changes nothing. Everything else is reported.
-- Only `cassette.blood` decides what a replay may answer. Without `--strict-replay` the last answer still repeats.
+- Only `cassette.blood` decides what a replay may answer. Without `--strict-replay` the last answer still repeats. Mixed HTTP/MCP cassettes validate every line via `decode_log_record` and filter takes to the requested `kind` (skipping valid records of the other kind and `loop_tripped` entries; `--strict-replay` tracks unused answers for the selected `kind` only and rejects any malformed line).
 - `desk.open` counts every accepted client once. Whoever refuses or drops a counted client gives its place back first (`Desk.hand_over`).
 - `Watch` owns all registrations of its poller. Nothing else registers there, and a wait for a slow client leaves the upstream out.
 - `tls.Tls` is provided in `main.blood` (`tls.awslc.Sys, tls.awslc.Live`) and in tests only. The `tls.io` constructors close the socket when they fail: never close it again.
@@ -60,7 +60,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test
+blood check && blood lint && blood test                             # 56 tests
 blood build --release -o ./bproxy && ./bproxy torture-check --all   # 33/33
 bsynth scan --repo . --json                                         # 0 hazards
 ```
