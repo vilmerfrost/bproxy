@@ -1,7 +1,7 @@
 # bproxy v1.2.0
 
 A local flight recorder and circuit breaker for agent traffic: LLM APIs over HTTP, and MCP servers over stdio.
-Written in Blood `0.0.28`, without Python. TLS comes from a linked AWS-LC. macOS (arm64) and Linux (x86_64).
+Written in Blood `0.0.30`, without Python. TLS comes from a linked AWS-LC. macOS (arm64) and Linux (x86_64).
 
 Use this instead of unmonitored HTTP/MCP calls. Run `bproxy --help` or add `--help` to any command for an example,
 the off switch and exit codes. `bproxy --version` prints `bproxy 1.2.0`.
@@ -25,7 +25,7 @@ bproxy inspect llm.jsonl --errors-only --json
 
 ## Build
 
-You need Blood `0.0.28` and Clang 16 or newer.
+You need Blood `0.0.30` and Clang 16 or newer.
 
 ```sh
 blood pkg fetch && blood build --release -o ./bproxy
@@ -291,7 +291,7 @@ to disable recording, including in sensitive project directories.
 | Package | Source | For |
 |---|---|---|
 | `bsafe` 0.4.0 | Git, commit `5909e486fe6172e4fce9e4db148a1c7afb95220c`, `caps: [.Fs]` | Redaction |
-| `tls`, `tls.io`, `tls.awslc` | Blood `0.0.28`. `tls.awslc` links a pinned static AWS-LC archive | `https` upstreams |
+| `tls`, `tls.io`, `tls.awslc` | Blood `0.0.30`. `tls.awslc` links a pinned static AWS-LC archive | `https` upstreams |
 | `btelemetry` 0.4.0 | Git, commit `550f76d80d85b262344aac10eccbf5ebeb0be5d8` | Local CLI metrics |
 
 MIT license, see [LICENSE](LICENSE).
